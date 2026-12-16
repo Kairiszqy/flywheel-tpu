@@ -12,30 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Query-outer block-sparse GQA over the pages selected by the MSA indexer."""
+"""Page accumulation shared by MSA prefill and decode."""
 
-import functools
-
-import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from flywheel_tpu.core.tpu import NUM_LANES, NUM_SUBLANES
-from flywheel_tpu.softmax_attention.config import LOG2E, NT_DIM_NUMBERS
+from flywheel_tpu.softmax_attention.config import NT_DIM_NUMBERS
 from flywheel_tpu.softmax_attention.kernels.decode import lane_broadcast
+from flywheel_tpu.sparse_attention.msa.common import PAGE_SIZE
 
-PAGE_SIZE = 128
 MASKED_SCORE = -1e30
 
 
-def msa_attention_kernel(
-    q_ref,
+def accumulate_pages(
+    query,
+    group,
     k_hbm_ref,
     v_hbm_ref,
     schedule_ref,
-    out_ref,
     k_ref,
     v_ref,
     k_sem,
@@ -44,10 +41,8 @@ def msa_attention_kernel(
     top_k: int,
     sm_scale_log2: float,
 ):
-    """Each program attends one query token and one KV head."""
-    rows, head_dim = q_ref.shape
-    group = pl.program_id(1)
-    query = q_ref[...]
+    """Return the running max, weight sum, and unnormalized output."""
+    rows, head_dim = query.shape
     offsets = jnp.arange(PAGE_SIZE, dtype=jnp.int32)[None, :]
 
     def attend_page(slot, state):
@@ -102,7 +97,7 @@ def msa_attention_kernel(
 
         return lax.cond(length > 0, attend, lambda state: state, state)
 
-    _, row_sum, acc = lax.fori_loop(
+    return lax.fori_loop(
         0,
         top_k,
         attend_page,
@@ -112,62 +107,26 @@ def msa_attention_kernel(
             jnp.zeros((rows, head_dim), jnp.float32),
         ),
     )
+
+
+def normalize_rows(acc, row_sum):
     denominator = jnp.where(row_sum > 0, row_sum, 1.0)
-    out_ref[...] = (acc / lane_broadcast(denominator, head_dim)).astype(
-        out_ref.dtype
-    )
+    return acc / lane_broadcast(denominator, acc.shape[-1])
 
 
-def msa_attention_pallas(
-    q: jax.Array,
-    k_cache: jax.Array,
-    v_cache: jax.Array,
-    schedule: jax.Array,
-    *,
-    top_k: int,
-    sm_scale: float,
-    interpret: bool,
-) -> jax.Array:
-    """Attend Q [tokens, KV heads, group size, head dimension].
-
-    Each schedule row interleaves physical page IDs and visible token counts.
-    A zero count skips a DMA and contributes nothing to the softmax.
-    """
-    tokens, groups, group_size, head_dim = q.shape
+def group_query_tile(q):
+    """Pad query rows to a TPU sublane multiple and describe their grid tile."""
+    _, _, group_size, head_dim = q.shape
     block_rows = pl.cdiv(group_size, NUM_SUBLANES) * NUM_SUBLANES
     q = jnp.pad(q, ((0, 0), (0, 0), (0, block_rows - group_size), (0, 0)))
-    q_spec = pl.BlockSpec(
+    spec = pl.BlockSpec(
         (None, None, block_rows, head_dim),
-        lambda token, group: (token, group, 0, 0),
+        lambda token, group, *_: (token, group, 0, 0),
     )
-    hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
-    schedule_spec = pl.BlockSpec(
-        (None, None, 1, schedule.shape[-1]),
-        lambda token, group: (token, group, 0, 0),
-        memory_space=pltpu.SMEM,
-    )
-    page = pltpu.VMEM((PAGE_SIZE, head_dim), q.dtype)
-    out = pl.pallas_call(
-        functools.partial(
-            msa_attention_kernel, top_k=top_k, sm_scale_log2=sm_scale * LOG2E
-        ),
-        grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=0,
-            grid=(tokens, groups),
-            in_specs=[q_spec, hbm_spec, hbm_spec, schedule_spec],
-            out_specs=q_spec,
-            scratch_shapes=(
-                page,
-                page,
-                pltpu.SemaphoreType.DMA,
-                pltpu.SemaphoreType.DMA,
-            ),
-        ),
-        out_shape=jax.ShapeDtypeStruct(q.shape, q.dtype),
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel", "parallel"),
-        ),
-        interpret=pltpu.InterpretParams() if interpret else False,
-        name="flash_msa",
-    )(q, k_cache, v_cache, schedule[..., None, :])
-    return out[:, :, :group_size, :]
+    return q, spec
+
+
+def page_scratch(head_dim, dtype):
+    """Buffers and semaphores for one selected K/V page."""
+    page = pltpu.VMEM((PAGE_SIZE, head_dim), dtype)
+    return page, page, pltpu.SemaphoreType.DMA, pltpu.SemaphoreType.DMA
