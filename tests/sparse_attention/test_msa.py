@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from benchmarks.common.msa import attention_reference, select_reference
 from flywheel_tpu.sparse_attention.msa.attention import flash_msa
 from flywheel_tpu.sparse_attention.msa.cache_write import msa_cache_write
 from flywheel_tpu.sparse_attention.msa.common import PAGE_SIZE
@@ -29,42 +30,31 @@ from flywheel_tpu.sparse_attention.msa.prefill import flash_msa_prefill
 INTERPRET = jax.default_backend() != "tpu"
 
 
-def reference(q, k, v, index_q, index_k, positions, table, top_k, scale):
-    """Score eligible pages, then use a dense softmax over the selected rows."""
-    out = np.zeros_like(q)
-    picks = np.full((*index_q.shape[:3], top_k), -1, dtype=np.int32)
-    groups = index_q.shape[2]
-    group_size = q.shape[2] // groups
-    for b, row in enumerate(positions):
-        for t, pos in enumerate(row):
-            if pos < 0:
-                continue
-            local = pos // PAGE_SIZE
-            for g in range(groups):
-                eligible = []
-                for logical, physical in enumerate(table[b]):
-                    if logical > local or physical < 0:
-                        continue
-                    end = min(PAGE_SIZE, pos + 1 - logical * PAGE_SIZE)
-                    score = (index_k[physical, :end] @ index_q[b, t, g]).max()
-                    eligible.append(
-                        (logical, np.inf if logical == local else score)
-                    )
-                eligible.sort(key=lambda item: -item[1])
-                blocks = [page for page, _ in eligible[:top_k]]
-                picks[b, t, g, : len(blocks)] = blocks
-                attended_k, attended_v = [], []
-                for page in blocks:
-                    physical = table[b, page]
-                    end = min(PAGE_SIZE, pos + 1 - page * PAGE_SIZE)
-                    attended_k.append(k[physical, g, :end])
-                    attended_v.append(v[physical, g, :end])
-                head = slice(g * group_size, (g + 1) * group_size)
-                logits = (q[b, t, head] @ np.concatenate(attended_k).T) * scale
-                probs = np.exp(logits - logits.max(axis=-1, keepdims=True))
-                probs /= probs.sum(axis=-1, keepdims=True)
-                out[b, t, head] = probs @ np.concatenate(attended_v)
-    return out, picks
+def check_forward(args, top_k, output, sm_scale=None):
+    """Compare the indexer and attention independently against NumPy."""
+    q, k, v, index_q, index_k, positions, table = args
+    positions_host, table_host = np.asarray(positions), np.asarray(table)
+    blocks = select_reference(
+        np.asarray(index_q, np.float32),
+        np.asarray(index_k, np.float32),
+        positions_host,
+        table_host,
+        top_k,
+    )
+    expected = attention_reference(
+        *(np.asarray(x, np.float32) for x in (q, k, v)),
+        positions_host,
+        table_host,
+        blocks,
+        sm_scale or q.shape[-1] ** -0.5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(output, np.float32), expected, atol=0.006, rtol=0.015
+    )
+    np.testing.assert_array_equal(
+        select_msa_blocks(index_q, index_k, positions, table, top_k=top_k),
+        blocks,
+    )
 
 
 @pytest.mark.parametrize(
@@ -96,28 +86,15 @@ def test_msa_forward(tokens, head_dim, group_size, top_k):
     index_q = sample((3, tokens, groups, 32))
     index_k = sample((7, PAGE_SIZE, 32)).at[6, tokens:].set(jnp.nan)
     scale = 0.125 if top_k == 5 else None
-    expected, blocks = reference(
-        *(np.asarray(x, np.float32) for x in (q, k, v, index_q, index_k)),
-        np.asarray(positions),
-        np.asarray(table),
-        top_k,
-        scale or head_dim**-0.5,
-    )
     args = (q, k, v, index_q, index_k, positions, table)
     kwargs = dict(top_k=top_k, sm_scale=scale, interpret=INTERPRET)
     forward = flash_msa_decode if tokens == 1 else flash_msa_prefill
     actual = forward(*args, **kwargs)
-    np.testing.assert_allclose(
-        np.asarray(actual, np.float32), expected, atol=0.006, rtol=0.015
-    )
+    check_forward(args, top_k, actual, scale)
     np.testing.assert_array_equal(
         np.asarray(actual)[np.asarray(positions) < 0], 0
     )
     np.testing.assert_array_equal(flash_msa(*args, **kwargs), actual)
-    np.testing.assert_array_equal(
-        select_msa_blocks(index_q, index_k, positions, table, top_k=top_k),
-        blocks,
-    )
 
 
 def test_indexer_reserves_local_page_and_ranks_each_group():
@@ -133,6 +110,83 @@ def test_indexer_reserves_local_page_and_ranks_each_group():
         select_msa_blocks(index_q, index_k, positions, table, top_k=2),
         [[[[2, 0], [2, 1]]]],
     )
+
+
+def test_indexer_across_query_and_page_tiles():
+    positions = jnp.full((1, 44), -1, dtype=jnp.int32)
+    positions = positions.at[0, :5].set(
+        jnp.array(
+            [0, 16 * PAGE_SIZE, -1, 35 * PAGE_SIZE, 32 * PAGE_SIZE],
+            dtype=jnp.int32,
+        )
+    )
+    positions = positions.at[0, -1].set(34 * PAGE_SIZE)
+    table = jnp.full((1, 35), -1, dtype=jnp.int32)
+    table = table.at[0, jnp.array([0, 1, 3, 16, 17, 32, 34])].set(
+        jnp.array([1, 0, 4, 2, 1, 3, 0], dtype=jnp.int32)
+    )
+    index_q = jnp.zeros((1, positions.shape[1], 3, 33), dtype=jnp.bfloat16)
+    index_q = index_q.at[..., -1].set(jnp.array([1, -1, 0], dtype=jnp.bfloat16))
+    index_k = jnp.zeros((4, PAGE_SIZE, 33), dtype=jnp.bfloat16)
+    index_k = index_k.at[..., -1].set(
+        jnp.array([2, 2, -4, 6], dtype=jnp.bfloat16)[:, None]
+    )
+    expected = np.full((1, positions.shape[1], 3, 5), -1, dtype=np.int32)
+    expected[0, [0, 1, 4, -1]] = [
+        [[0, -1, -1, -1, -1]] * 3,
+        [[16, 0, 1, -1, -1]] * 3,
+        [[32, 0, 1, 17, 16], [32, 16, 0, 1, 17], [32, 0, 1, 16, 17]],
+        [[34, 32, 0, 1, 17], [34, 16, 0, 1, 17], [34, 0, 1, 16, 17]],
+    ]
+    np.testing.assert_array_equal(
+        select_msa_blocks(index_q, index_k, positions, table, top_k=5), expected
+    )
+
+
+def test_msa_write_prefill_then_decode():
+    rng = np.random.default_rng(781)
+    table = jnp.array([[4, 2, -1], [1, 3, 0]], dtype=jnp.int32)
+    kv_heads, head_dim, index_dim = 2, 128, 64
+
+    def sample(shape):
+        return jnp.asarray(rng.normal(size=shape), dtype=jnp.bfloat16)
+
+    cache_shape = (5, kv_heads, PAGE_SIZE, head_dim)
+    caches = (
+        sample(cache_shape),
+        sample(cache_shape),
+        sample((5, PAGE_SIZE, index_dim)),
+    )
+    expected_k, expected_v, expected_index_k = [
+        np.array(cache) for cache in caches
+    ]
+    for positions in (
+        jnp.array([[127, 128, 129, 130], [255, 256, -1, -1]], dtype=jnp.int32),
+        jnp.array([[131], [257]], dtype=jnp.int32),
+    ):
+        batch, tokens = positions.shape
+        new_k = sample((batch, tokens, kv_heads, head_dim))
+        new_v = sample(new_k.shape)
+        new_index_k = sample((batch, tokens, index_dim))
+        caches = msa_cache_write(
+            new_k, new_v, new_index_k, *caches, positions, table
+        )
+        for request, token in np.argwhere(np.asarray(positions) >= 0):
+            logical, offset = divmod(int(positions[request, token]), PAGE_SIZE)
+            page = int(table[request, logical])
+            expected_k[page, :, offset] = new_k[request, token]
+            expected_v[page, :, offset] = new_v[request, token]
+            expected_index_k[page, offset] = new_index_k[request, token]
+        for cache, expected in zip(
+            caches, (expected_k, expected_v, expected_index_k), strict=True
+        ):
+            np.testing.assert_array_equal(cache, expected)
+
+        k, v, index_k = caches
+        q = sample((batch, tokens, 3 * kv_heads, head_dim))
+        index_q = sample((batch, tokens, kv_heads, index_dim))
+        args = (q, k, v, index_q, index_k, positions, table)
+        check_forward(args, 2, flash_msa(*args, top_k=2, interpret=INTERPRET))
 
 
 def test_cache_write_crosses_pages_and_preserves_other_rows():

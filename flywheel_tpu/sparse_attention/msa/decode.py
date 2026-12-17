@@ -49,7 +49,12 @@ def flash_msa_decode(
             "MSA decode requires exactly one query token per request."
         )
     schedule = msa_page_schedule(
-        index_q, index_k_cache, query_positions, block_table, top_k
+        index_q,
+        index_k_cache,
+        query_positions,
+        block_table,
+        top_k,
+        interpret=interpret,
     )
     out = msa_decode_pallas(
         grouped_q,

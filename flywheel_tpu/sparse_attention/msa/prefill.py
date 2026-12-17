@@ -45,7 +45,12 @@ def flash_msa_prefill(
         q, k_cache, v_cache, index_q, index_k_cache, sm_scale
     )
     schedule = msa_page_schedule(
-        index_q, index_k_cache, query_positions, block_table, top_k
+        index_q,
+        index_k_cache,
+        query_positions,
+        block_table,
+        top_k,
+        interpret=interpret,
     )
     out = msa_prefill_pallas(
         grouped_q,

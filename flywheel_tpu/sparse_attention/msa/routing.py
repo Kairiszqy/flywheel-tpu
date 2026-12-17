@@ -21,11 +21,22 @@ from flywheel_tpu.sparse_attention.msa.indexer import select_msa_blocks
 
 
 def msa_page_schedule(
-    index_q, index_k_cache, query_positions, block_table, top_k
+    index_q,
+    index_k_cache,
+    query_positions,
+    block_table,
+    top_k,
+    *,
+    interpret=None,
 ):
     """Return physical pages and lengths as [tokens, KV heads, top_k, 2]."""
     logical = select_msa_blocks(
-        index_q, index_k_cache, query_positions, block_table, top_k=top_k
+        index_q,
+        index_k_cache,
+        query_positions,
+        block_table,
+        top_k=top_k,
+        interpret=interpret,
     )
     batch, tokens, groups, _ = logical.shape
     physical = block_table[

@@ -18,15 +18,18 @@ import functools
 
 import jax
 import jax.numpy as jnp
+from jax import lax
 
 from flywheel_tpu.sparse_attention.msa.common import (
     PAGE_SIZE,
     check_positions_and_table,
 )
-from flywheel_tpu.sparse_attention.msa.kernels.indexer import msa_indexer
+from flywheel_tpu.sparse_attention.msa.kernels.indexer import (
+    indexer_scores_pallas,
+)
 
 
-@functools.partial(jax.jit, static_argnames=("top_k",))
+@functools.partial(jax.jit, static_argnames=("top_k", "interpret"))
 def select_msa_blocks(
     index_q: jax.Array,
     index_k_cache: jax.Array,
@@ -34,6 +37,7 @@ def select_msa_blocks(
     block_table: jax.Array,
     *,
     top_k: int,
+    interpret: bool | None = None,
 ) -> jax.Array:
     """Rank pages by causal max score, with the local block ranked first.
 
@@ -42,6 +46,9 @@ def select_msa_blocks(
     Query positions are [B, T], with -1 for padded queries. The int32 block
     table maps each request's logical pages to physical pages and uses -1
     for unused entries. Visible index projections must be finite.
+
+    By default the scoring kernel uses native execution when the process's
+    default backend is TPU, and the TPU interpreter otherwise.
 
     Returns logical page IDs [B, T, KV heads, top_k], padded with -1.
     """
@@ -69,6 +76,15 @@ def select_msa_blocks(
         raise ValueError(
             "top_k must be positive and at most pages_per_request."
         )
-    return msa_indexer(
-        index_q, index_k_cache, query_positions, block_table, top_k
+    if interpret is None:
+        interpret = jax.default_backend() != "tpu"
+    scores = indexer_scores_pallas(
+        index_q,
+        index_k_cache,
+        query_positions,
+        block_table,
+        interpret=interpret,
     )
+    # JAX top-k preserves score order and prefers lower logical IDs on ties.
+    best_scores, blocks = lax.top_k(scores, top_k)
+    return jnp.where(best_scores > -jnp.inf, blocks, -1)
