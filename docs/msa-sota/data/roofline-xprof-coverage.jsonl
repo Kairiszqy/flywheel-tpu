@@ -1,0 +1,16 @@
+{"case": "q1-131072", "implementation": "full-flywheel", "hlo_op_name": "msa_indexer_scores.1", "occurrences": 8.0, "avg_time": 157.49, "model_flop_rate": 0.0, "normalized_flop_rate": 0.0, "hbm_bw": 0.0}
+{"case": "q1-131072", "implementation": "full-flywheel", "hlo_op_name": "flash_msa_decode.1", "occurrences": 8.0, "avg_time": 82.85734375, "model_flop_rate": 0.0, "normalized_flop_rate": 0.0, "hbm_bw": 0.0}
+{"case": "q1-131072", "implementation": "full-rpa", "hlo_op_name": "msa_indexer_scores.1", "occurrences": 8.0, "avg_time": 157.37828125, "model_flop_rate": 0.0, "normalized_flop_rate": 0.0, "hbm_bw": 0.0}
+{"case": "q1-131072", "implementation": "full-rpa", "hlo_op_name": "RPAd-p_128-bq_1_1-bkv_2048_2048.1", "occurrences": 8.0, "avg_time": 5.9534375, "model_flop_rate": 0.0, "normalized_flop_rate": 0.0, "hbm_bw": 0.0}
+{"case": "q1-32768", "implementation": "full-flywheel", "hlo_op_name": "flash_msa_decode.1", "occurrences": 8.0, "avg_time": 82.564375, "model_flop_rate": 0.0, "normalized_flop_rate": 0.0, "hbm_bw": 0.0}
+{"case": "q1-32768", "implementation": "full-flywheel", "hlo_op_name": "msa_indexer_scores.1", "occurrences": 8.0, "avg_time": 39.31609375, "model_flop_rate": 0.0, "normalized_flop_rate": 0.0, "hbm_bw": 0.0}
+{"case": "q1-32768", "implementation": "full-rpa", "hlo_op_name": "msa_indexer_scores.1", "occurrences": 8.0, "avg_time": 39.35203125, "model_flop_rate": 0.0, "normalized_flop_rate": 0.0, "hbm_bw": 0.0}
+{"case": "q1-32768", "implementation": "full-rpa", "hlo_op_name": "RPAd-p_128-bq_1_1-bkv_2048_2048.1", "occurrences": 8.0, "avg_time": 6.14296875, "model_flop_rate": 0.0, "normalized_flop_rate": 0.0, "hbm_bw": 0.0}
+{"case": "q128-131072", "implementation": "full-flywheel", "hlo_op_name": "flash_msa_prefill.1", "occurrences": 8.0, "avg_time": 10508.655625, "model_flop_rate": 0.0, "normalized_flop_rate": 0.0, "hbm_bw": 0.0}
+{"case": "q128-131072", "implementation": "full-flywheel", "hlo_op_name": "msa_indexer_scores.1", "occurrences": 8.0, "avg_time": 704.01015625, "model_flop_rate": 0.0, "normalized_flop_rate": 0.0, "hbm_bw": 0.0}
+{"case": "q128-131072", "implementation": "full-rpa", "hlo_op_name": "msa_indexer_scores.1", "occurrences": 8.0, "avg_time": 689.56125, "model_flop_rate": 0.0, "normalized_flop_rate": 0.0, "hbm_bw": 0.0}
+{"case": "q128-131072", "implementation": "full-rpa", "hlo_op_name": "RPAd-p_128-bq_1_1-bkv_2048_2048.1", "occurrences": 8.0, "avg_time": 553.6165625, "model_flop_rate": 0.0, "normalized_flop_rate": 0.0, "hbm_bw": 0.0}
+{"case": "q128-32768", "implementation": "full-flywheel", "hlo_op_name": "flash_msa_prefill.1", "occurrences": 8.0, "avg_time": 5608.99328125, "model_flop_rate": 0.0, "normalized_flop_rate": 0.0, "hbm_bw": 0.0}
+{"case": "q128-32768", "implementation": "full-flywheel", "hlo_op_name": "msa_indexer_scores.1", "occurrences": 8.0, "avg_time": 177.69578125, "model_flop_rate": 0.0, "normalized_flop_rate": 0.0, "hbm_bw": 0.0}
+{"case": "q128-32768", "implementation": "full-rpa", "hlo_op_name": "RPAd-p_128-bq_1_1-bkv_2048_2048.1", "occurrences": 8.0, "avg_time": 553.24890625, "model_flop_rate": 0.0, "normalized_flop_rate": 0.0, "hbm_bw": 0.0}
+{"case": "q128-32768", "implementation": "full-rpa", "hlo_op_name": "msa_indexer_scores.1", "occurrences": 8.0, "avg_time": 174.4690625, "model_flop_rate": 0.0, "normalized_flop_rate": 0.0, "hbm_bw": 0.0}

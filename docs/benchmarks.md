@@ -263,6 +263,9 @@ NumPy references on the first and last query of the last request. The cache
 write check verifies all updated slots. Use `--operations` to choose which
 stages to time and `--help` for the batch and head geometry options.
 
+See the [TPU v6e MSA benchmark and analysis](msa-sota/README.md) for the
+RPA v3 comparison, device traces, and KV tile experiments.
+
 ## Linear attention
 
 GDN prefill on one v6e chip, n_kq = 16 and d_k = d_v = 128, with T tokens
