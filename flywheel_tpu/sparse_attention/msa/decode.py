@@ -19,7 +19,7 @@ import functools
 import jax
 
 from flywheel_tpu.sparse_attention.msa.common import group_queries
-from flywheel_tpu.sparse_attention.msa.kernels.decode import msa_decode_pallas
+from flywheel_tpu.sparse_attention.msa.kernels.attention import msa_attention_pallas
 from flywheel_tpu.sparse_attention.msa.routing import msa_page_schedule
 
 
@@ -37,7 +37,7 @@ def flash_msa_decode(
     sm_scale: float | None = None,
     interpret: bool = False,
 ) -> jax.Array:
-    """Apply causal MSA to one paged query token per request in parallel splits.
+    """Apply causal MSA to one paged query token per request.
 
     Uses the operand layout of flash_msa. Positions of -1 produce zero output.
     """
@@ -56,7 +56,7 @@ def flash_msa_decode(
         top_k,
         interpret=interpret,
     )
-    out = msa_decode_pallas(
+    out = msa_attention_pallas(
         grouped_q,
         k_cache,
         v_cache,

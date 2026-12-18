@@ -251,6 +251,11 @@ inputs. Forward includes block selection and reads an already populated cache.
 One query token per request exercises decode. Longer query chunks exercise
 prefill. Context lengths include the query chunk and may end mid-page.
 
+The main attention stage uses an RPA v3-style pipeline. It gathers tiles of
+selected pages directly from the separate K and V caches and prefetches the
+next tile across both pages and query groups. The indexer still selects the
+pages independently for each query and KV head group.
+
 ```bash
 uv run --no-sync python -m benchmarks.sparse_attention.bench_msa \
     --query-tokens 1 128 --context-tokens 8192 32768 --top-k 8 \

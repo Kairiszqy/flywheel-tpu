@@ -19,7 +19,7 @@ import functools
 import jax
 
 from flywheel_tpu.sparse_attention.msa.common import group_queries
-from flywheel_tpu.sparse_attention.msa.kernels.prefill import msa_prefill_pallas
+from flywheel_tpu.sparse_attention.msa.kernels.attention import msa_attention_pallas
 from flywheel_tpu.sparse_attention.msa.routing import msa_page_schedule
 
 
@@ -52,7 +52,7 @@ def flash_msa_prefill(
         top_k,
         interpret=interpret,
     )
-    out = msa_prefill_pallas(
+    out = msa_attention_pallas(
         grouped_q,
         k_cache,
         v_cache,
