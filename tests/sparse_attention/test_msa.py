@@ -59,12 +59,13 @@ def check_forward(args, top_k, output, sm_scale=None):
 
 @pytest.mark.parametrize(
     "tokens,head_dim,group_size,top_k",
-    [(17, 128, 3, 2), (1, 256, 9, 1), (1, 128, 3, 5)],
+    [(17, 128, 3, 2), (1, 256, 9, 1), (1, 128, 3, 5), (9, 256, 9, 19)],
 )
 def test_msa_forward(tokens, head_dim, group_size, top_k):
     rng = np.random.default_rng(80)
     groups = 2
-    local_start = 4 * PAGE_SIZE
+    pages = max(5, top_k)
+    local_start = (pages - 1) * PAGE_SIZE
     positions = jnp.array(
         [
             list(range(local_start, local_start + tokens)),
@@ -73,18 +74,25 @@ def test_msa_forward(tokens, head_dim, group_size, top_k):
         ],
         dtype=jnp.int32,
     )
+    page_ids = rng.permutation(pages + 1)
     table = jnp.array(
-        [[3, 0, 5, 4, 6], [2, -1, -1, -1, -1], [-1] * 5], dtype=jnp.int32
+        [page_ids[:pages], [page_ids[-1]] + [-1] * (pages - 1), [-1] * pages],
+        dtype=jnp.int32,
     )
+    local = page_ids[pages - 1]
 
     def sample(shape):
         return jnp.asarray(rng.normal(size=shape), dtype=jnp.bfloat16)
 
     q = sample((3, tokens, groups * group_size, head_dim))
-    k = sample((7, groups, PAGE_SIZE, head_dim)).at[6, :, tokens:].set(jnp.nan)
-    v = sample(k.shape).at[6, :, tokens:].set(jnp.nan)
+    k = (
+        sample((pages + 1, groups, PAGE_SIZE, head_dim))
+        .at[local, :, tokens:]
+        .set(jnp.nan)
+    )
+    v = sample(k.shape).at[local, :, tokens:].set(jnp.nan)
     index_q = sample((3, tokens, groups, 32))
-    index_k = sample((7, PAGE_SIZE, 32)).at[6, tokens:].set(jnp.nan)
+    index_k = sample((pages + 1, PAGE_SIZE, 32)).at[local, tokens:].set(jnp.nan)
     scale = 0.125 if top_k == 5 else None
     args = (q, k, v, index_q, index_k, positions, table)
     kwargs = dict(top_k=top_k, sm_scale=scale, interpret=INTERPRET)
