@@ -6,6 +6,9 @@ consume Flywheel's selected pages was **1.41–2.18× faster for decode** and
 **97–98% of the prefill forward latency gap** to the attention operation.
 The measured comparison uses a single TPU v6e.
 
+See the [TPU v6e roofline analysis](roofline.md) for the modeled KV bandwidth,
+useful compute rates, and the shared indexer breakdown.
+
 ## Setup
 
 - Flywheel revision [`7f48051`](https://github.com/Kairiszqy/flywheel-tpu/commit/7f480511d2f9c9aaaefcc5bd7217250f8f96daa7),
