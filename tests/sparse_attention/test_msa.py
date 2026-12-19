@@ -19,13 +19,16 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from benchmarks.common.msa import attention_reference, select_reference
 from flywheel_tpu.sparse_attention.msa.attention import flash_msa
 from flywheel_tpu.sparse_attention.msa.cache_write import msa_cache_write
 from flywheel_tpu.sparse_attention.msa.common import PAGE_SIZE
 from flywheel_tpu.sparse_attention.msa.decode import flash_msa_decode
 from flywheel_tpu.sparse_attention.msa.indexer import select_msa_blocks
 from flywheel_tpu.sparse_attention.msa.prefill import flash_msa_prefill
+from tests.sparse_attention.msa_reference import (
+    attention_reference,
+    select_reference,
+)
 
 INTERPRET = jax.default_backend() != "tpu"
 

@@ -243,26 +243,6 @@ PYTHONPATH=. uv run --no-sync python benchmarks/softmax_attention/kvcache_scenar
     --trace results/benchmark/kvcache_scenarios_mla/traces
 ```
 
-## MiniMax Sparse Attention
-
-The MSA benchmark times block selection, forward attention, and cache writes
-on a single TPU. It also times the original tiled JAX indexer on the same
-inputs. Forward includes block selection and reads an already populated cache.
-One query token per request exercises decode. Longer query chunks exercise
-prefill. Context lengths include the query chunk and may end mid-page.
-
-```bash
-uv run --no-sync python -m benchmarks.sparse_attention.bench_msa \
-    --query-tokens 1 128 --context-tokens 8192 32768 --top-k 8 \
-    --output results/benchmark/msa/benchmark.jsonl
-```
-
-Each record includes the median call latency, tokens per second, and the number
-of checked query rows. Selection and attention are checked against independent
-NumPy references on the first and last query of the last request. The cache
-write check verifies all updated slots. Use `--operations` to choose which
-stages to time and `--help` for the batch and head geometry options.
-
 ## Linear attention
 
 GDN prefill on one v6e chip, n_kq = 16 and d_k = d_v = 128, with T tokens

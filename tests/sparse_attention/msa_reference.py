@@ -12,11 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Independent NumPy references and an XLA indexer baseline for MSA."""
+"""Independent NumPy references for MSA correctness tests."""
 
-import jax.numpy as jnp
 import numpy as np
-from jax import lax
 
 from flywheel_tpu.sparse_attention.msa.common import PAGE_SIZE
 
@@ -72,53 +70,3 @@ def attention_reference(q, k, v, positions, table, blocks, scale):
                         attended_v
                     )
     return out
-
-
-def xla_indexer(index_q, index_k, positions, table, *, top_k):
-    """The original tiled JAX page scorer, with the same top-k contract."""
-    _, tokens, groups, index_dim = index_q.shape
-    pages = table.shape[1]
-    tile = min(tokens, 16)
-    padding = -tokens % tile
-    logical = jnp.arange(pages, dtype=jnp.int32)
-    keys_at = logical[:, None] * PAGE_SIZE + jnp.arange(PAGE_SIZE)[None, :]
-
-    def route_request(operands):
-        queries, positions, page_ids = operands
-        valid = (page_ids >= 0) & (page_ids < index_k.shape[0])
-        keys = index_k[jnp.clip(page_ids, 0, index_k.shape[0] - 1)]
-        keys = keys.reshape(-1, index_dim)
-        queries = jnp.pad(queries, ((0, padding), (0, 0), (0, 0)))
-        positions = jnp.pad(positions, (0, padding), constant_values=-1)
-
-        def route_tile(operands):
-            query, position = operands
-            scores = jnp.dot(
-                query.reshape(tile * groups, index_dim),
-                keys.T,
-                preferred_element_type=jnp.float32,
-            ).reshape(tile, groups, pages, PAGE_SIZE)
-            local = position // PAGE_SIZE
-            eligible = (
-                (local[:, None] >= 0)
-                & (local[:, None] < pages)
-                & valid[None, :]
-            )
-            visible = eligible[..., None] & (keys_at <= position[:, None, None])
-            scores = jnp.where(visible[:, None], scores, -jnp.inf).max(-1)
-            is_local = eligible & (logical == local[:, None])
-            best, blocks = lax.top_k(
-                jnp.where(is_local[:, None], jnp.inf, scores), top_k
-            )
-            return jnp.where(best > -jnp.inf, blocks, -1)
-
-        picks = lax.map(
-            route_tile,
-            (
-                queries.reshape(-1, tile, groups, index_dim),
-                positions.reshape(-1, tile),
-            ),
-        )
-        return picks.reshape(-1, groups, top_k)[:tokens]
-
-    return lax.map(route_request, (index_q, positions, table))
