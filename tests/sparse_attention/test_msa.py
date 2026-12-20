@@ -19,7 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from flywheel_tpu.sparse_attention.msa.attention import flash_msa
+from flywheel_tpu.sparse_attention.msa.attention import flash_msa, flash_msa_m3
 from flywheel_tpu.sparse_attention.msa.cache_write import msa_cache_write
 from flywheel_tpu.sparse_attention.msa.common import PAGE_SIZE
 from flywheel_tpu.sparse_attention.msa.decode import flash_msa_decode
@@ -58,6 +58,37 @@ def check_forward(args, top_k, output, sm_scale=None):
         select_msa_blocks(index_q, index_k, positions, table, top_k=top_k),
         blocks,
     )
+
+
+@pytest.mark.parametrize("tokens,pages", [(2, 18), (1, 18), (1, 1)])
+def test_msa_m3_forward(tokens, pages):
+    rng = np.random.default_rng(314)
+
+    def sample(shape):
+        return jnp.asarray(rng.normal(size=shape), dtype=jnp.bfloat16)
+
+    q = sample((1, tokens, 64, 128))
+    k = sample((pages, 4, 128, 128))
+    v = sample(k.shape)
+    index_q = sample((1, tokens, 4, 128))
+    index_k = sample((pages, 128, 128))
+    positions = (pages - 1) * 128 + jnp.arange(tokens, dtype=jnp.int32)[None]
+    table = jnp.arange(pages - 1, -1, -1, dtype=jnp.int32)[None]
+    args = (q, k, v, index_q, index_k, positions, table)
+    actual = flash_msa_m3(*args, interpret=INTERPRET)
+    assert actual.shape == q.shape
+    assert actual.dtype == jnp.bfloat16
+    check_forward(args, min(16, pages), actual)
+
+
+def test_msa_m3_rejects_other_index_dimensions():
+    q = jax.ShapeDtypeStruct((1, 1, 64, 128), jnp.bfloat16)
+    kv = jax.ShapeDtypeStruct((1, 4, 128, 128), jnp.bfloat16)
+    index_q = jax.ShapeDtypeStruct((1, 1, 4, 64), jnp.bfloat16)
+    index_k = jax.ShapeDtypeStruct((1, 128, 64), jnp.bfloat16)
+    metadata = jax.ShapeDtypeStruct((1, 1), jnp.int32)
+    with pytest.raises(ValueError, match="MiniMax-M3 requires index Q"):
+        flash_msa_m3.trace(q, kv, kv, index_q, index_k, metadata, metadata)
 
 
 @pytest.mark.parametrize(

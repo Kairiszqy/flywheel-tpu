@@ -18,8 +18,15 @@ import functools
 
 import jax
 
+from flywheel_tpu.sparse_attention.msa.common import PAGE_SIZE
 from flywheel_tpu.sparse_attention.msa.decode import flash_msa_decode
 from flywheel_tpu.sparse_attention.msa.prefill import flash_msa_prefill
+
+M3_QUERY_HEADS = 64
+M3_KV_HEADS = 4
+M3_HEAD_DIM = 128
+M3_INDEX_DIM = 128
+M3_TOP_K = 16
 
 
 @functools.partial(jax.jit, static_argnames=("top_k", "sm_scale", "interpret"))
@@ -73,5 +80,64 @@ def flash_msa(
         block_table,
         top_k=top_k,
         sm_scale=sm_scale,
+        interpret=interpret,
+    )
+
+
+@functools.partial(jax.jit, static_argnames=("interpret",))
+def flash_msa_m3(
+    q: jax.Array,
+    k_cache: jax.Array,
+    v_cache: jax.Array,
+    index_q: jax.Array,
+    index_k_cache: jax.Array,
+    query_positions: jax.Array,
+    block_table: jax.Array,
+    *,
+    interpret: bool = False,
+) -> jax.Array:
+    """Apply MSA with the MiniMax-M3 attention dimensions and block budget.
+
+    Uses the flash_msa layout with Q [B, T, 64, 128], K/V caches
+    [pages, 4, 128, 128], and index queries [B, T, 4, 128]. The index key
+    cache has shape [pages, 128, 128], with the single head implicit.
+    Each of the four groups serves 16 query heads and selects up to 16
+    pages. A narrower block table uses its full width as the budget.
+
+    This is a single-layer operation on projected inputs. The model's
+    hidden size of 6144 and 60 layers are handled by the caller.
+    """
+    if q.ndim != 4 or q.shape[-2:] != (M3_QUERY_HEADS, M3_HEAD_DIM):
+        raise ValueError("MiniMax-M3 requires Q [B, T, 64, 128].")
+    if (
+        k_cache.ndim != 4
+        or k_cache.shape[1:]
+        != (
+            M3_KV_HEADS,
+            PAGE_SIZE,
+            M3_HEAD_DIM,
+        )
+        or v_cache.shape != k_cache.shape
+    ):
+        raise ValueError(
+            "MiniMax-M3 requires matching K/V [pages, 4, 128, 128]."
+        )
+    if index_q.shape != (*q.shape[:2], M3_KV_HEADS, M3_INDEX_DIM):
+        raise ValueError("MiniMax-M3 requires index Q [B, T, 4, 128].")
+    if index_k_cache.shape != (k_cache.shape[0], PAGE_SIZE, M3_INDEX_DIM):
+        raise ValueError("MiniMax-M3 requires index K [pages, 128, 128].")
+    if block_table.ndim != 2 or not block_table.shape[1]:
+        raise ValueError(
+            "Expected a nonempty block table [B, pages_per_request]."
+        )
+    return flash_msa(
+        q,
+        k_cache,
+        v_cache,
+        index_q,
+        index_k_cache,
+        query_positions,
+        block_table,
+        top_k=min(M3_TOP_K, block_table.shape[1]),
         interpret=interpret,
     )

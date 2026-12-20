@@ -421,6 +421,39 @@ Return:
 
 Implementation: [mla/prefill.py](../flywheel_tpu/softmax_attention/mla/prefill.py).
 
+## Sparse attention
+
+### flash_msa_m3
+
+Apply MiniMax-M3 sparse attention to one layer's projected queries and paged
+caches. The caller supplies projections from the model with hidden size 6144
+and 60 transformer layers.
+
+```python
+from flywheel_tpu.sparse_attention.msa.attention import flash_msa_m3
+
+out = flash_msa_m3(
+    q, k_cache, v_cache, index_q, index_k_cache, query_positions, block_table
+)
+```
+
+| Input | Shape |
+| --- | --- |
+| `q` | `[batch, query_tokens, 64, 128]` |
+| `k_cache`, `v_cache` | `[physical_pages, 4, 128, 128]` |
+| `index_q` | `[batch, query_tokens, 4, 128]` |
+| `index_k_cache` | `[physical_pages, 128, 128]` with one implicit index head |
+| `query_positions` | `[batch, query_tokens]` |
+| `block_table` | `[batch, pages_per_request]` |
+
+Queries and caches use BF16. Positions and the block table use int32, with
+`-1` for padding. Main K/V and index K must already include the query chunk
+and share physical page IDs. Each KV head serves 16 query heads. Each group
+selects up to 16 pages of 128 tokens, including the local page. The function
+uses decode for one query token per request and prefill for longer chunks.
+It returns BF16 output with the shape of `q`. Pass `interpret=True` to run on
+the CPU interpreter.
+
 ## Linear attention
 
 The linear-attention layers of hybrid models, Gated DeltaNet (GDN, e.g.
