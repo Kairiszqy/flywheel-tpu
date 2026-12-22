@@ -24,6 +24,7 @@ from flywheel_tpu.sparse_attention.msa.cache_write import msa_cache_write
 from flywheel_tpu.sparse_attention.msa.common import PAGE_SIZE
 from flywheel_tpu.sparse_attention.msa.decode import flash_msa_decode
 from flywheel_tpu.sparse_attention.msa.indexer import select_msa_blocks
+from flywheel_tpu.sparse_attention.msa.kernels.indexer import indexer_top_k_pallas
 from flywheel_tpu.sparse_attention.msa.prefill import flash_msa_prefill
 from tests.sparse_attention.msa_reference import (
     attention_reference,
@@ -93,12 +94,13 @@ def test_msa_m3_rejects_other_index_dimensions():
 
 @pytest.mark.parametrize(
     "tokens,head_dim,group_size,top_k",
-    [(17, 128, 3, 2), (1, 256, 9, 1), (1, 128, 3, 5)],
+    [(17, 128, 3, 2), (1, 256, 9, 1), (1, 128, 3, 5), (9, 256, 9, 19)],
 )
 def test_msa_forward(tokens, head_dim, group_size, top_k):
     rng = np.random.default_rng(80)
     groups = 2
-    local_start = 4 * PAGE_SIZE
+    pages = max(5, top_k)
+    local_start = (pages - 1) * PAGE_SIZE
     positions = jnp.array(
         [
             list(range(local_start, local_start + tokens)),
@@ -107,18 +109,25 @@ def test_msa_forward(tokens, head_dim, group_size, top_k):
         ],
         dtype=jnp.int32,
     )
+    page_ids = rng.permutation(pages + 1)
     table = jnp.array(
-        [[3, 0, 5, 4, 6], [2, -1, -1, -1, -1], [-1] * 5], dtype=jnp.int32
+        [page_ids[:pages], [page_ids[-1]] + [-1] * (pages - 1), [-1] * pages],
+        dtype=jnp.int32,
     )
+    local = page_ids[pages - 1]
 
     def sample(shape):
         return jnp.asarray(rng.normal(size=shape), dtype=jnp.bfloat16)
 
     q = sample((3, tokens, groups * group_size, head_dim))
-    k = sample((7, groups, PAGE_SIZE, head_dim)).at[6, :, tokens:].set(jnp.nan)
-    v = sample(k.shape).at[6, :, tokens:].set(jnp.nan)
+    k = (
+        sample((pages + 1, groups, PAGE_SIZE, head_dim))
+        .at[local, :, tokens:]
+        .set(jnp.nan)
+    )
+    v = sample(k.shape).at[local, :, tokens:].set(jnp.nan)
     index_q = sample((3, tokens, groups, 32))
-    index_k = sample((7, PAGE_SIZE, 32)).at[6, tokens:].set(jnp.nan)
+    index_k = sample((pages + 1, PAGE_SIZE, 32)).at[local, tokens:].set(jnp.nan)
     scale = 0.125 if top_k == 5 else None
     args = (q, k, v, index_q, index_k, positions, table)
     kwargs = dict(top_k=top_k, sm_scale=scale, interpret=INTERPRET)
@@ -174,6 +183,62 @@ def test_indexer_across_query_and_page_tiles():
     ]
     np.testing.assert_array_equal(
         select_msa_blocks(index_q, index_k, positions, table, top_k=5), expected
+    )
+
+
+@pytest.mark.parametrize("tokens", (1, 65))
+def test_large_indexer_keeps_logical_order_on_ties(tokens):
+    pages, groups, top_k = 131, 4, 5
+    table = np.arange(pages - 1, -1, -1, dtype=np.int32)
+    table[[0, 3, 128]] = (-1, pages, -1)
+    positions = np.full((1, tokens), (pages - 1) * PAGE_SIZE, np.int32)
+    if tokens > 1:
+        positions[0, :5] = (
+            -1,
+            0,
+            2 * PAGE_SIZE,
+            128 * PAGE_SIZE,
+            pages * PAGE_SIZE,
+        )
+
+    # Equal finite scores exercise ties at the cutoff and across page tiles.
+    query = jnp.ones((1, tokens, groups, 128), jnp.bfloat16)
+    keys = jnp.ones((pages, PAGE_SIZE, 128), jnp.bfloat16)
+    expected = np.full((1, tokens, groups, top_k), -1, dtype=np.int32)
+    for token, position in enumerate(positions[0]):
+        local = position // PAGE_SIZE
+        if 0 <= local < pages:
+            earlier = np.flatnonzero(
+                (table[:local] >= 0) & (table[:local] < pages)
+            )
+            picks = (
+                [local] if 0 <= table[local] < pages else []
+            ) + earlier.tolist()
+            picks = picks[:top_k]
+            expected[0, token, :, : len(picks)] = picks
+
+    actual = select_msa_blocks(
+        query,
+        keys,
+        jnp.asarray(positions),
+        jnp.asarray(table[None]),
+        top_k=top_k,
+    )
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_indexer_top_k_matches_float_order():
+    scores = jnp.asarray(
+        [
+            [-0.0, 0.0, 1.0, -0.0, 0.0, 1.0, -jnp.inf, -jnp.inf],
+            [jnp.nan, 2.0, jnp.inf, -jnp.inf, 2.0, -jnp.nan, 1.0, 3.0],
+        ],
+        dtype=jnp.float32,
+    )
+    values, logical = jax.lax.top_k(scores, 7)
+    expected = jnp.where(values > -jnp.inf, logical, -1)
+    np.testing.assert_array_equal(
+        indexer_top_k_pallas(scores, 7, interpret=INTERPRET), expected
     )
 
 

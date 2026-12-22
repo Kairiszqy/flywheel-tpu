@@ -20,13 +20,46 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from flywheel_tpu.core.tpu import BF16_TILE_ROWS, NUM_LANES
 from flywheel_tpu.sparse_attention.msa.common import (
     PAGE_SIZE,
     check_positions_and_table,
 )
 from flywheel_tpu.sparse_attention.msa.kernels.indexer import (
     indexer_scores_pallas,
+    indexer_top_k_pallas,
 )
+
+
+def _select_top_k(scores, top_k):
+    # JAX top-k preserves score order and prefers lower logical IDs on ties.
+    best_scores, blocks = lax.top_k(scores, top_k)
+    return jnp.where(best_scores > -jnp.inf, blocks, -1)
+
+
+def _decode_contiguous(
+    index_q, index_k_cache, query_positions, block_table, top_k
+):
+    """Score physical pages in order and gather the compact page maxima."""
+    physical_pages, _, index_dim = index_k_cache.shape
+    queries = index_q[0, 0]
+    logits = jnp.dot(
+        queries,
+        index_k_cache.reshape(-1, index_dim).T,
+        preferred_element_type=jnp.float32,
+    )
+    scores = logits.reshape(queries.shape[0], physical_pages, PAGE_SIZE).max(-1)
+    page_ids = block_table[0]
+    valid = (page_ids >= 0) & (page_ids < physical_pages)
+    scores = jnp.take(scores, jnp.clip(page_ids, 0, physical_pages - 1), axis=1)
+    logical = jnp.arange(page_ids.size, dtype=jnp.int32)
+    local = query_positions[0, 0] // PAGE_SIZE
+    scores = jnp.where(
+        valid & (logical <= local),
+        jnp.where(logical == local, jnp.inf, scores),
+        -jnp.inf,
+    )
+    return _select_top_k(scores, top_k)[None, None]
 
 
 @functools.partial(jax.jit, static_argnames=("top_k", "interpret"))
@@ -56,7 +89,7 @@ def select_msa_blocks(
         raise ValueError(
             "Expected nonempty index_q [B, T, KV heads, index dim]."
         )
-    batch, tokens, _, index_dim = index_q.shape
+    batch, tokens, groups, index_dim = index_q.shape
     check_positions_and_table(query_positions, block_table, batch)
     if query_positions.shape[1] != tokens:
         raise ValueError(
@@ -78,13 +111,48 @@ def select_msa_blocks(
         )
     if interpret is None:
         interpret = jax.default_backend() != "tpu"
-    scores = indexer_scores_pallas(
-        index_q,
-        index_k_cache,
-        query_positions,
-        block_table,
-        interpret=interpret,
-    )
-    # JAX top-k preserves score order and prefers lower logical IDs on ties.
-    best_scores, blocks = lax.top_k(scores, top_k)
-    return jnp.where(best_scores > -jnp.inf, blocks, -1)
+
+    num_pages = block_table.shape[1]
+
+    def select_paged():
+        scores = indexer_scores_pallas(
+            index_q,
+            index_k_cache,
+            query_positions,
+            block_table,
+            interpret=interpret,
+        )
+        # The reduction kernel amortizes dispatch across many score rows
+        # when the requested selection is small.
+        if (
+            not interpret
+            and tokens > 1
+            and batch * tokens * groups >= 128
+            and 128 <= num_pages <= 4096
+            and top_k <= 16
+        ):
+            return indexer_top_k_pallas(scores, top_k)
+        return _select_top_k(scores, top_k)
+
+    physical_pages = index_k_cache.shape[0]
+    if (
+        not interpret
+        and batch == tokens == 1
+        and groups <= BF16_TILE_ROWS
+        and index_dim == NUM_LANES
+        and num_pages >= 128
+        and physical_pages <= num_pages
+    ):
+        local = query_positions[0, 0] // PAGE_SIZE
+        # Preserve causal DMA pruning when the visible prefix is short.
+        scan_cache = (local + 1 >= (physical_pages + 1) // 2) & (
+            local < num_pages
+        )
+        return lax.cond(
+            scan_cache,
+            lambda: _decode_contiguous(
+                index_q, index_k_cache, query_positions, block_table, top_k
+            ),
+            select_paged,
+        )
+    return select_paged()
