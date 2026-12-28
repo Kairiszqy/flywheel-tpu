@@ -29,8 +29,10 @@ from flywheel_tpu.sparse_attention.msa.common import PAGE_SIZE
 MIN_QUERY_ROWS = 16
 MAX_QUERY_ROWS = 128
 PAGES_PER_TILE = 8
-LARGE_QUERY_ROWS = 512
-WIDE_PAGES_PER_TILE = 32
+DECODE_QUERY_ROWS = 512
+DECODE_PAGES_PER_TILE = 32
+PREFILL_QUERY_ROWS = 2048
+PREFILL_PAGES_PER_TILE = 24
 TOP_K_ROWS_PER_TILE = 64
 
 
@@ -126,18 +128,20 @@ def indexer_scores_pallas(
     batch, tokens, groups, index_dim = index_q.shape
     rows = tokens * groups
     num_pages = block_table.shape[1]
-    # A wider page tile amortizes DMA setup in decode and reuses its keys
-    # across more queries in prefill. Keep the smaller scratch geometry for
-    # narrow workloads and devices with less VMEM.
+    decode = tokens == 1
+    wide_pages = DECODE_PAGES_PER_TILE if decode else PREFILL_PAGES_PER_TILE
+    wide_rows = DECODE_QUERY_ROWS if decode else PREFILL_QUERY_ROWS
+    # Decode amortizes DMA setup. Prefill reuses each 24-page key tile
+    # across up to 2048 query rows on devices with enough VMEM.
     wide = (
         not interpret
         and index_dim == NUM_LANES
-        and num_pages >= WIDE_PAGES_PER_TILE
-        and (tokens == 1 or rows >= MAX_QUERY_ROWS)
+        and num_pages >= wide_pages
+        and (decode or rows >= MAX_QUERY_ROWS)
         and pltpu.get_tpu_info().vmem_capacity_bytes >= 32 * 1024**2
     )
-    pages_per_tile = WIDE_PAGES_PER_TILE if wide else PAGES_PER_TILE
-    max_query_rows = LARGE_QUERY_ROWS if wide else MAX_QUERY_ROWS
+    pages_per_tile = wide_pages if wide else PAGES_PER_TILE
+    max_query_rows = wide_rows if wide else MAX_QUERY_ROWS
     query_rows = min(
         max_query_rows, max(MIN_QUERY_ROWS, pl.next_power_of_2(rows))
     )

@@ -243,6 +243,26 @@ PYTHONPATH=. uv run --no-sync python benchmarks/softmax_attention/kvcache_scenar
     --trace results/benchmark/kvcache_scenarios_mla/traces
 ```
 
+## MiniMax-M3 indexer
+
+The indexer benchmark calls the same `select_msa_blocks` entry point used by
+MiniMax-M3 attention. It uses batch size 1, four BF16 index query groups of
+width 128, and a shuffled cache of 128-token pages. The tuned prefill path
+uses up to 2,048 query rows and 24 pages per scoring tile.
+
+```bash
+JAX_PLATFORMS=tpu uv run --no-sync python -m benchmarks.sparse_attention.bench_msa_indexer \
+    --query-tokens 1 512 --context-tokens 32768 131072
+```
+
+`route_TFLOP/s` uses the indexer's median device time, including top-k.
+`score_TFLOP/s` uses the Pallas scoring kernel's median device time when it
+runs. Both count two FLOPs per multiply-add over each query's visible index
+keys. The scorer columns show a dash for the contiguous XLA decode path.
+Use `--trace-dir results/benchmark/msa-indexer/traces` to keep the XProf
+captures. On the shared benchmark host, pass `--shared-host-locks` to acquire
+its existing TPU locks.
+
 ## Linear attention
 
 GDN prefill on one v6e chip, n_kq = 16 and d_k = d_v = 128, with T tokens
