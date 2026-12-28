@@ -50,6 +50,12 @@ from flywheel_tpu.softmax_attention.mla.kernels.prefill import (
     REQUEST_SHIFT,
     mla_prefill_schedule,
 )
+from flywheel_tpu.sparse_attention.common.utils import (
+    FP8_DTYPE,
+    SLAB_POSITIONS,
+    bitmap_rows,
+    byte_planes,
+)
 from flywheel_tpu.sparse_attention.dsa.kernels.gather import (
     NOPE_WORDS,
     QUAD_TOKENS,
@@ -59,12 +65,12 @@ from flywheel_tpu.sparse_attention.dsa.kernels.gather import (
     sparse_core_mesh,
 )
 from flywheel_tpu.sparse_attention.dsa.kernels.sparse_mla import (
-    byte_planes,
+    PROBABILITY_DTYPE,
 )
 from flywheel_tpu.topk.kernels.sparse_core_topk import WORD_BYTES
 
-FP8_DTYPE = jnp.dtype(jnp.float8_e4m3fn)
 FP8_BYTES = FP8_DTYPE.itemsize
+PROBABILITY_BYTES = PROBABILITY_DTYPE.itemsize
 # A staged key row: the latent dims, the rope dims, then zero lanes up to a
 # whole lane tile, which the queries' zero lanes meet.
 KEY_ROW_DIM = LATENT_DIM + NUM_LANES
@@ -95,9 +101,6 @@ MIN_BLOCK_KV = 512
 MAX_BLOCK_KV = 2048
 TARGET_ITEM_SCORES = TARGET_ROWS * MIN_BLOCK_KV
 VMEM_BUDGET_FRACTION = 0.75
-# A bitmap word row covers SLAB_POSITIONS positions: bit b of lane l flags
-# position b * NUM_LANES + l of the slab.
-SLAB_POSITIONS = WORD_BITS * NUM_LANES
 SLAB_SHIFT = SLAB_POSITIONS.bit_length() - 1
 LANE_SHIFT = NUM_LANES.bit_length() - 1
 SEM_NOPE = 0
@@ -180,11 +183,6 @@ class QueryBlock(NamedTuple):
     kv_len: jax.Array
     first_position: jax.Array
     num_kv_blocks: jax.Array
-
-
-def bitmap_rows(num_slabs: int) -> int:
-    """Word rows of a token's bitmap: its slabs in whole sublane tiles."""
-    return pl.cdiv(num_slabs, NUM_SUBLANES) * NUM_SUBLANES
 
 
 def clear_bitmap(
@@ -743,7 +741,7 @@ class MaskedDenseKernel:
         self, query_slot: jax.Array, group: int, is_first: jax.Array
     ) -> tuple[pl.Slice, jax.Array, jax.Array]:
         """Row group group's online-softmax update by the staged kv block:
-        returns its rows, fp8 probabilities and the rescale of its earlier
+        returns its rows, bf16 probabilities and the rescale of its earlier
         sums."""
         refs = self.refs
         rows = pl.ds(group * self.group_rows, self.group_rows)
@@ -772,9 +770,7 @@ class MaskedDenseKernel:
         # Note (david): row_sum keeps a partial sum per lane, which the q
         # block's finish adds up once.
         refs.row_sum[rows] = rescale * previous_sum + lane_sums(probabilities)
-        # Note (david): probabilities round to fp8 for P @ V, as the sparse
-        # MLA's do; each is at most 1, so none overflows.
-        return rows, probabilities.astype(FP8_DTYPE), rescale
+        return rows, probabilities.astype(PROBABILITY_DTYPE), rescale
 
     def accumulate(
         self,
@@ -1073,9 +1069,11 @@ def masked_dense_vmem_bytes(
     )
     state_bytes = num_rows * (2 * NUM_LANES + LATENT_DIM) * F32_BYTES
     lse_bytes = NUM_QUERY_SLOTS * q_rows * NUM_LANES * F32_BYTES
-    # Note (david): f32 scores, their exponentials and fp8 probabilities of
+    # Note (david): f32 scores, their exponentials and bf16 probabilities of
     # two row groups are live at once.
-    score_bytes = 2 * group_rows * block_kv * (2 * F32_BYTES + FP8_BYTES)
+    score_bytes = (
+        2 * group_rows * block_kv * (2 * F32_BYTES + PROBABILITY_BYTES)
+    )
     return (
         ring_bytes
         + key_bytes

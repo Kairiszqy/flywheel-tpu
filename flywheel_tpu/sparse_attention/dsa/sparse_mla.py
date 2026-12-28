@@ -31,6 +31,11 @@ from flywheel_tpu.softmax_attention.mla.kernels.decode import (
     LATENT_DIM,
     ROPE_DIM,
 )
+from flywheel_tpu.sparse_attention.common.utils import (
+    chunk_starts,
+    lane_rows,
+    slot_indices,
+)
 from flywheel_tpu.sparse_attention.dsa.cache_write import (
     check_caches,
     check_requests,
@@ -47,7 +52,6 @@ from flywheel_tpu.sparse_attention.dsa.kernels.gather import (
     META_WORDS,
     NOPE_WORDS,
     ROPE_WORDS,
-    UNUSED_INDEX,
     dsa_gather_pallas,
     dsa_topk_gather_pallas,
     gather_slots,
@@ -92,26 +96,15 @@ MIN_CHUNK_TOKENS = 32
 MAX_CHUNK_TOKENS = 256
 
 
-def default_chunk_tokens(num_tokens: int) -> int:
-    """Tokens a chunk of a call of num_tokens tokens holds: a whole number of
-    attention steps."""
-    step_tokens = tokens_per_step(num_tokens)
+def default_chunk_tokens(num_tokens: int, top_k: int) -> int:
+    """Tokens a chunk of a call of num_tokens tokens of top_k slots holds: a
+    whole number of attention steps."""
+    step_tokens = tokens_per_step(num_tokens, top_k)
     target = min(
         MAX_CHUNK_TOKENS,
         max(MIN_CHUNK_TOKENS, pl.cdiv(num_tokens, TARGET_CHUNKS)),
     )
     return pl.cdiv(target, step_tokens) * step_tokens
-
-
-def chunk_starts(num_tokens: int, chunk_tokens: int) -> list[int]:
-    """First tokens of chunks of chunk_tokens tokens that cover num_tokens:
-    consecutive, the last one moved back to end at num_tokens, so that every
-    chunk has one size and shares one compile; its tokens that the chunk
-    before it holds too are computed twice, to the same values."""
-    return [
-        min(first, num_tokens - chunk_tokens)
-        for first in range(0, num_tokens, chunk_tokens)
-    ]
 
 
 def token_metadata(
@@ -131,7 +124,7 @@ def token_metadata(
     padding. A pure function of cu_q_lens and kv_lens, which layers share.
     """
     request, position = token_positions(cu_q_lens, kv_lens, num_tokens)
-    step_tokens = tokens_per_step(num_tokens)
+    step_tokens = tokens_per_step(num_tokens, top_k)
     used = jnp.clip(position + 1, 0, top_k).reshape(-1, step_tokens).max(1)
     blocked = (used + BLOCK_SLOTS - 1) // BLOCK_SLOTS * BLOCK_SLOTS
     step_slots = jnp.where(blocked > max_blocked_slots(top_k), top_k, blocked)
@@ -144,15 +137,6 @@ def token_metadata(
         META_WORDS,
     )
     return token_meta, step_slots
-
-
-def lane_rows(columns: dict[int, jax.Array], num_words: int) -> jax.Array:
-    """(N, num_words) rows of the (N,) columns keyed by their lane, zeros in
-    the other lanes."""
-    zeros = jnp.zeros_like(next(iter(columns.values())))
-    return jnp.stack(
-        [columns.get(lane, zeros) for lane in range(num_words)], axis=1
-    )
 
 
 def chunk_row(first_index_row: int, first_token: int) -> jax.Array:
@@ -298,7 +282,7 @@ def chunk_attention(
     queries padded to whole attention steps and each token's top_k slots
     to gather_slots(top_k)."""
     num_tokens = q_nope.shape[0]
-    step_tokens = tokens_per_step(num_tokens)
+    step_tokens = tokens_per_step(num_tokens, top_k)
     # Note (david): the attention steps over whole groups of tokens, so the
     # padded rows join with no position and a zero output.
     padded_tokens = pl.cdiv(num_tokens, step_tokens) * step_tokens
@@ -359,8 +343,8 @@ def dsa_sparse_mla(
     """Each query token attends its selected cache positions as MQA with one
     key head of the latent and the rope, and the latent as the value.
 
-    The probabilities round to fp8 for P @ V, as the dense MLA kernels'
-    do. One kernel serves decode and prefill tokens alike.
+    The probabilities round to bf16 for P @ V. One kernel serves decode
+    and prefill tokens alike.
 
     Args:
       q_nope: (T, H, LATENT_DIM) bf16 queries with W_UK absorbed, packed
@@ -369,9 +353,8 @@ def dsa_sparse_mla(
       nope_cache, rope_cache: dsa_cache_shapes(num_pages, page_size) int32
         split fp8 cache, holding every token the indices name; read only.
       topk_indices: (T, top_k) int32 logical positions within each token's
-        request, -1 for an unused slot; top_k a multiple of 128. Slots from
-        min(top_k, position + 1) on are unused whatever they hold. Read in
-        place.
+        request, -1 for an unused slot; any top_k. Slots from
+        min(top_k, position + 1) on are unused whatever they hold.
       cu_q_lens: (B + 1,) int32 from 0, nondecreasing: request r's tokens are
         rows [cu_q_lens[r], cu_q_lens[r + 1]); rows past cu_q_lens[B] are
         padding, with a zero output.
@@ -383,7 +366,7 @@ def dsa_sparse_mla(
         kv_scale; traced, so a new scale compiles no new kernel.
       return_lse: also return the natural-log lse.
       chunk_tokens: tokens a chunk holds, a multiple of the attention step's
-        tokens; default_chunk_tokens(T) if None.
+        tokens; default_chunk_tokens(T, top_k) if None.
 
     Returns:
       out (T, H, LATENT_DIM) bf16, or (out, lse) with return_lse, lse (H, T)
@@ -394,10 +377,11 @@ def dsa_sparse_mla(
         q_nope, q_pe, nope_cache, rope_cache, cu_q_lens, kv_lens, block_table
     )
     check_indices(topk_indices, num_tokens)
+    top_k = topk_indices.shape[1]
     if chunk_tokens is None:
-        chunk_tokens = default_chunk_tokens(num_tokens)
+        chunk_tokens = default_chunk_tokens(num_tokens, top_k)
     else:
-        check_chunk_tokens(chunk_tokens, num_tokens)
+        check_chunk_tokens(chunk_tokens, num_tokens, top_k)
     chunk = chunk_attention(
         q_nope,
         q_pe,
@@ -406,7 +390,7 @@ def dsa_sparse_mla(
         cu_q_lens,
         kv_lens,
         block_table,
-        top_k=topk_indices.shape[1],
+        top_k=top_k,
         sm_scale=sm_scale,
         kv_scale=kv_scale,
         return_lse=return_lse,
@@ -437,17 +421,15 @@ def attend_in_chunks(
     return outputs
 
 
-def slot_indices(topk_indices: jax.Array, num_slots: int) -> jax.Array:
-    """The (T, num_slots) indices the gather reads: the (T, top_k) indices,
-    then UNUSED_INDEX in the slots past top_k."""
-    top_k = topk_indices.shape[1]
-    if top_k == num_slots:
-        return topk_indices
-    return jnp.pad(
-        topk_indices,
-        ((0, 0), (0, num_slots - top_k)),
-        constant_values=UNUSED_INDEX,
-    )
+def whole_chunk_slots(top_k: int) -> int:
+    """top_k slots up to whole CHUNK_SLOTS chunks: the index row the
+    SparseCore kernels read."""
+    return pl.cdiv(top_k, CHUNK_SLOTS) * CHUNK_SLOTS
+
+
+def whole_chunk_indices(topk_indices: jax.Array) -> jax.Array:
+    """The (T, top_k) indices, then UNUSED_INDEX through whole chunks."""
+    return slot_indices(topk_indices, whole_chunk_slots(topk_indices.shape[1]))
 
 
 def check_operands(
@@ -485,10 +467,10 @@ def check_operands(
         )
 
 
-def check_chunk_tokens(chunk_tokens: int, num_tokens: int) -> None:
+def check_chunk_tokens(chunk_tokens: int, num_tokens: int, top_k: int) -> None:
     """Fails unless chunk_tokens is a multiple of the attention step's tokens
-    in a call of num_tokens tokens."""
-    step_tokens = tokens_per_step(num_tokens)
+    in a call of num_tokens tokens of top_k slots."""
+    step_tokens = tokens_per_step(num_tokens, top_k)
     if chunk_tokens % step_tokens:
         raise ValueError(
             f"chunk_tokens must be a multiple of {step_tokens} tokens; got"
@@ -497,19 +479,18 @@ def check_chunk_tokens(chunk_tokens: int, num_tokens: int) -> None:
 
 
 def check_indices(topk_indices: jax.Array, num_tokens: int) -> None:
-    """Fails unless topk_indices is (num_tokens, top_k) int32 with top_k a
-    multiple of CHUNK_SLOTS."""
-    if topk_indices.ndim != 2 or topk_indices.shape[0] != num_tokens:
+    """Fails unless topk_indices is (num_tokens, top_k) int32 with top_k
+    positive."""
+    if (
+        topk_indices.ndim != 2
+        or topk_indices.shape[0] != num_tokens
+        or topk_indices.shape[1] < 1
+    ):
         raise ValueError(
-            f"topk_indices must be ({num_tokens}, top_k); got"
-            f" {topk_indices.shape}."
+            f"topk_indices must be ({num_tokens}, top_k) with top_k positive;"
+            f" got {topk_indices.shape}."
         )
     elif topk_indices.dtype != jnp.dtype(jnp.int32):
         raise NotImplementedError(
             f"topk_indices must be int32; got {topk_indices.dtype}."
-        )
-    elif topk_indices.shape[1] % CHUNK_SLOTS:
-        raise ValueError(
-            f"top_k must be a multiple of {CHUNK_SLOTS}; got"
-            f" {topk_indices.shape[1]}."
         )
