@@ -32,9 +32,11 @@ PAGES_PER_TILE = 8
 DECODE_QUERY_ROWS = 512
 DECODE_PAGES_PER_TILE = 32
 PREFILL_QUERY_ROWS = 2048
-PREFILL_PAGES_PER_TILE = 32
+PREFILL_PAGES_PER_TILE = 128
 LEGACY_PREFILL_PAGES_PER_TILE = 24
 TOP_K_ROWS_PER_TILE = 64
+PAGE_MASK_BITS = 32
+PREFILL_MASK_WORDS = PREFILL_PAGES_PER_TILE // PAGE_MASK_BITS
 
 
 def _start_page_copies(
@@ -150,76 +152,84 @@ def _prefill_indexer_kernel(
     sem,
     state_ref,
 ):
-    pages_per_tile = PREFILL_PAGES_PER_TILE
-    tiles_per_group = NUM_LANES // pages_per_tile
-
     def start_tile(tile, buffer):
-        live_mask, count = _start_page_copies(
-            table_ref.at[tile, 0],
-            keys_hbm_ref,
-            keys_ref.at[buffer],
-            sem.at[buffer],
-            tile * pages_per_tile,
-            last_page_ref[0, 0],
-            pages_per_tile,
-            True,
-        )
-        state_ref[buffer, 0] = live_mask
-        state_ref[buffer, 1] = count
+        count = 0
+        # Each 32-page segment has its own validity bits. All transfers
+        # signal the same semaphore for this key buffer.
+        for word in range(PREFILL_MASK_WORDS):
+            start = word * PAGE_MASK_BITS
+            mask, copied = _start_page_copies(
+                table_ref.at[tile, 0, pl.ds(start, PAGE_MASK_BITS)],
+                keys_hbm_ref,
+                keys_ref.at[
+                    buffer, pl.ds(start * PAGE_SIZE, PAGE_MASK_BITS * PAGE_SIZE)
+                ],
+                sem.at[buffer],
+                tile * PREFILL_PAGES_PER_TILE + start,
+                last_page_ref[0, 0],
+                PAGE_MASK_BITS,
+                True,
+            )
+            state_ref[buffer, word + 1] = mask
+            count += copied
+        state_ref[buffer, 0] = count
 
     # The last grid axis is sequential. Across its steps, the next key tile
     # can stay in flight while this invocation writes its aligned score slab.
-    def score_tile(part):
-        tile = pl.program_id(2) * tiles_per_group + part
-        buffer = tile & 1
+    tile = pl.program_id(2)
+    buffer = tile & 1
 
-        @pl.when(tile == 0)
-        def _():
-            start_tile(0, 0)
+    @pl.when(tile == 0)
+    def _():
+        start_tile(0, 0)
 
-        live_mask = state_ref[buffer, 0]
-        count = state_ref[buffer, 1]
+    masks = [state_ref[buffer, word + 1] for word in range(PREFILL_MASK_WORDS)]
+    count = state_ref[buffer, 0]
 
-        @pl.when(tile + 1 < table_ref.shape[0])
-        def _():
-            start_tile(tile + 1, 1 - buffer)
+    @pl.when(tile + 1 < table_ref.shape[0])
+    def _():
+        start_tile(tile + 1, 1 - buffer)
 
-        def score_pages():
-            keys = keys_ref.at[buffer]
-            _wait_for_pages(keys, sem.at[buffer], count)
-            # Reduce the key-token rows before transposing the compact result.
-            # This avoids the cross-lane token reduction of Q @ K.T.
-            logits = lax.dot_general(
-                keys[...],
-                q_ref[...],
-                NT_DIM_NUMBERS,
-                preferred_element_type=jnp.float32,
-            )
-            scores = logits.reshape(pages_per_tile, PAGE_SIZE, -1).max(1).T
-            return _mask_page_scores(
-                scores, positions_ref[...], tile * pages_per_tile, live_mask
-            )
-
-        slots = pl.ds(part * pages_per_tile, pages_per_tile)
-        scores_ref[:, slots] = lax.cond(
-            count > 0,
-            score_pages,
-            lambda: jnp.full(
-                (q_ref.shape[0], pages_per_tile), -jnp.inf, jnp.float32
-            ),
+    def score_pages():
+        keys = keys_ref.at[buffer]
+        _wait_for_pages(keys, sem.at[buffer], count)
+        # Reduce the key-token rows before transposing the compact result.
+        logits = lax.dot_general(
+            keys[...],
+            q_ref[...],
+            NT_DIM_NUMBERS,
+            preferred_element_type=jnp.float32,
+        )
+        scores = logits.reshape(PREFILL_PAGES_PER_TILE, PAGE_SIZE, -1).max(1).T
+        positions = positions_ref[...]
+        return jnp.concatenate(
+            [
+                _mask_page_scores(
+                    scores[:, start : start + PAGE_MASK_BITS],
+                    positions,
+                    tile * PREFILL_PAGES_PER_TILE + start,
+                    mask,
+                )
+                for start, mask in zip(
+                    range(0, PREFILL_PAGES_PER_TILE, PAGE_MASK_BITS), masks
+                )
+            ],
+            axis=1,
         )
 
-    for part in range(tiles_per_group):
-        score_tile(part)
+    scores_ref[...] = lax.cond(
+        count > 0,
+        score_pages,
+        lambda: jnp.full(scores_ref.shape, -jnp.inf, jnp.float32),
+    )
 
 
 def _prefill_indexer_scores(
     q, positions, last_pages, block_table, keys, query_rows
 ):
     batch, padded_rows, index_dim = q.shape
-    page_groups = pl.cdiv(block_table.shape[1], NUM_LANES)
-    padded_pages = page_groups * NUM_LANES
-    page_tiles = padded_pages // PREFILL_PAGES_PER_TILE
+    page_tiles = pl.cdiv(block_table.shape[1], PREFILL_PAGES_PER_TILE)
+    padded_pages = page_tiles * PREFILL_PAGES_PER_TILE
     table = jnp.pad(
         block_table,
         ((0, 0), (0, padded_pages - block_table.shape[1])),
@@ -230,7 +240,7 @@ def _prefill_indexer_scores(
         _prefill_indexer_kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
-            grid=(batch, padded_rows // query_rows, page_groups),
+            grid=(batch, padded_rows // query_rows, page_tiles),
             in_specs=[
                 pl.BlockSpec(
                     (None, query_rows, index_dim),
@@ -253,11 +263,11 @@ def _prefill_indexer_scores(
                 pl.BlockSpec(memory_space=pltpu.HBM),
             ],
             out_specs=pl.BlockSpec(
-                (None, query_rows, NUM_LANES),
-                lambda request, query_tile, page_group: (
+                (None, query_rows, PREFILL_PAGES_PER_TILE),
+                lambda request, query_tile, page_tile: (
                     request,
                     query_tile,
-                    page_group,
+                    page_tile,
                 ),
             ),
             scratch_shapes=(
@@ -266,7 +276,7 @@ def _prefill_indexer_scores(
                     keys.dtype,
                 ),
                 pltpu.SemaphoreType.DMA((2,)),
-                pltpu.SMEM((2, 2), jnp.int32),
+                pltpu.SMEM((2, PREFILL_MASK_WORDS + 1), jnp.int32),
             ),
         ),
         out_shape=jax.ShapeDtypeStruct(

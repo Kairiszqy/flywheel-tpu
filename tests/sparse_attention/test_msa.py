@@ -246,13 +246,14 @@ def test_indexer_top_k_matches_float_order():
 def test_prefill_indexer_prefetches_across_output_groups():
     pages, tokens, groups = 257, 513, 4
     positions = np.full((2, tokens), -1, dtype=np.int32)
-    positions[0, :7] = [0, 31, 32, 127, 128, 255, 256]
+    positions[0, :11] = [0, 31, 32, 63, 64, 95, 96, 127, 128, 255, 256]
     positions[1, :7] = [1, 64, 95, 126, 129, 160, 256]
     positions[:, -1] = [128, 32]
     positions = np.where(positions >= 0, positions * PAGE_SIZE + 7, -1)
     positions[1, 7] = pages * PAGE_SIZE
     table = np.full((2, pages), -1, dtype=np.int32)
     table[0, [0, 31, 32, 127, 128, 255, 256]] = [2, 1, 7, 4, 0, 3, 2]
+    table[0, [63, 64, 95, 96]] = [3, 2, 0, 1]
     table[1, [1, 32, 64, 95, 126, 129, 160, 256]] = [1, 0, 3, 4, 2, 1, 4, 0]
     rng = np.random.default_rng(233)
     query = rng.integers(-4, 5, (2, tokens, groups, 128)).astype(np.float32)

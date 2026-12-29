@@ -2,9 +2,28 @@
 
 The baseline is commit `8b90ab1`. Benchmarks use one TPU v6e, batch size 1, 4 index query groups, 128-dimensional BF16 projections, 128 tokens per page, and ordered top-16 selection. Keys use a shuffled physical page table. Times are medians over 20 warm device samples. Useful TFLOP/s counts two FLOPs per multiply-accumulate for each causal query–key pair. The routing denominator includes scoring, selection, and the indexer's data movement.
 
-The production v6e prefill path uses up to 2,048 query rows, 32 pages per key tile, FP32 `K @ Q.T`, and two VMEM key buffers. It reduces key-token rows before transposing the compact maxima. Each scoring output slab contains 128 consecutive logical pages and feeds the selector in row-major order. The top-k row tile is sized for the workload and bounded by a 2 MiB input score tile on this path.
+The v6e prefill path uses up to 2,048 query rows, FP32 `K @ Q.T`, and two VMEM key buffers. It reduces key-token rows before transposing the compact maxima. Each scoring output slab contains 128 consecutive logical pages and feeds the selector in row-major order. The top-k row tile is sized for the workload and bounded by a 2 MiB input score tile on this path.
 
-## Production benchmark
+## Current 128-page tile
+
+The current v6e key tile covers all 128 pages in an output slab. It tracks validity in four 32-bit masks and waits for all the pages in the buffer on one semaphore. At 512 query tokens and 128K context, the 128-page prototype cut indexer latency from 311.9 to 283.4 µs and increased scorer throughput from 329.8 to 378.6 TFLOP/s. The scorer used 12.5 MiB of scoped VMEM, up from 6.5 MiB. At 32K context, the same workload went from 95.1 to 86.3 µs.
+
+Capture a single indexer run and open it in XProf on the TPU host.
+
+```bash
+logdir=$(mktemp -d "$HOME/msa-p128-xprof.XXXXXX")
+LIBTPU_INIT_ARGS=--xla_xprof_register_llo_debug_info=true JAX_PLATFORMS=tpu \
+  .venv/bin/python -m benchmarks.sparse_attention.bench_msa_indexer \
+  --shared-host-locks --query-tokens 512 --context-tokens 131072 \
+  --trace-dir "$logdir"
+
+profile=$(find "$logdir" -mindepth 1 -maxdepth 1 -type d -name 'q512-kv131072-*' -print -quit)
+"$HOME/xprof-nightly-env/bin/xprof" server --logdir="$profile" --port=8793 --grpc_port=50053
+```
+
+In Kernel Viewer, select `jit_select_msa_blocks` and `msa_indexer_scores.1`.
+
+## Original 32-page production benchmark
 
 | Query tokens | Context tokens | Baseline total µs | Optimized total µs | Optimized scorer µs | Optimized scorer TFLOP/s | Optimized top-k µs | Optimized indexer TFLOP/s |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -15,7 +34,7 @@ The production v6e prefill path uses up to 2,048 query rows, 32 pages per key ti
 | 512 | 32,768 | 296.0 | 94.8 | 53.5 | 318.77 | 35.2 | 179.79 |
 | 512 | 131,072 | 664.2 | 311.8 | 207.9 | 329.86 | 97.7 | 219.97 |
 
-The representative 512-token, 128K run is 2.13× faster. With normally distributed BF16 inputs, the full MiniMax-M3 forward pass at that shape fell from 3.47 ms to 3.11 ms. Its main attention custom call took 2.58 ms in both measurements. The decode rows use the existing XLA contiguous scorer and selector, so the benchmark's Pallas phase columns are empty.
+The 32-page implementation was 2.13× faster than the starting baseline at 512 query tokens and 128K context. With normally distributed BF16 inputs, the full MiniMax-M3 forward pass at that shape fell from 3.47 ms to 3.11 ms. Its main attention custom call took 2.58 ms in both measurements. The decode rows use the XLA contiguous scorer and selector, so the benchmark's Pallas phase columns are empty.
 
 ## Scoring geometry
 
@@ -57,7 +76,7 @@ The chunked variants below gather each key tile once and immediately reduce scor
 | QK with paged prefetch | 382.9 | 179.1 | 215.9 | 628.7 | 1.06 | 37.4 / 77.9 | 11,521 / 11,125 | 0.03 |
 | KQ with paged prefetch | 213.7 | 320.9 | 215.9 | 459.3 | 1.45 | 64.2 / 6.3 | 2,197 / 1,780 | 0.03 |
 
-QK reshape lowering increased scheduled spill and fill bundles. KQ reduced cross-lane operations from 12,802 to 1,970 at the same geometry. Peak modeled VREG liveness was 185 in both unchunked schedules and 61 in the 512-row KQ chunk. The row chunks shrank the logical FP32 tile from 24 MiB to 3 or 6 MiB and reduced static spills, but their extra dot calls, loop work, and repeated use of operands cost more time. At 32 pages the retained scorer has a 32 MiB logical logits tile. Its physical storage is scheduled and reused by the compiler.
+QK reshape lowering increased scheduled spill and fill bundles. KQ reduced cross-lane operations from 12,802 to 1,970 at the same geometry. Peak modeled VREG liveness was 185 in both unchunked schedules and 61 in the 512-row KQ chunk. The row chunks shrank the logical FP32 tile from 24 MiB to 3 or 6 MiB and reduced static spills, but their extra dot calls, loop work, and repeated use of operands cost more time. The 32-page scorer has a 32 MiB logical logits tile. Its physical storage is scheduled and reused by the compiler.
 
 A gather-only diagnostic with a dummy epilogue took 119.0 µs without overlap and 83.5 µs with a second key buffer. With the full QK math restored, prefetch saved 36.7 µs. With KQ restored, it saved 36.9 µs. These comparisons measure the benefit of overlapping DMA with compute. The implementation uses explicit page-table-driven DMA because each tile requires multiple indirect copies, valid-slot tracking, and a shared completion count. [JAX TPU pipelining](https://docs.jax.dev/en/latest/pallas/tpu/pipelining.html)
 
@@ -100,7 +119,7 @@ Wider row tiles substantially cut selection latency. The 1,024-row tile was also
 
 The initial attempt to place a 24-page block directly in the output row layout failed Mosaic's tile alignment check. Grouping four 32-page subtiles into one 128-page output slab allowed the scorer to write directly to the selector's layout. Baseline `copy.4` and `copy.7`, approximately 18.1 and 5.2 µs respectively, disappeared from the optimized HLO. Summed copy times dropped from 24.3 to 0.9 µs. The original and retained scorer custom calls used 3.57 MiB and 6.55 MiB of scoped VMEM respectively in the prototype. Key double-buffering and the larger output slab use additional VMEM in exchange for less HBM layout work and overlapped transfers.
 
-The production Kernel Viewer capture reports 65.8% MXU slots and 8.2% XLU slots, versus 39.2% and 81.7% for the original scorer. It shows 8,796 spill and 7,139 fill bundles across a statically unrolled four-subtile group. The original scorer had 11,522 and 11,125 in a one-tile body. These percentages describe compiler scheduling only.
+The 32-page Kernel Viewer capture reports 65.8% MXU slots and 8.2% XLU slots, versus 39.2% and 81.7% for the original scorer. It shows 8,796 spill and 7,139 fill bundles across a statically unrolled four-subtile group. The original scorer had 11,522 and 11,125 in a one-tile body. These percentages describe compiler scheduling only.
 
 ## Decode
 
