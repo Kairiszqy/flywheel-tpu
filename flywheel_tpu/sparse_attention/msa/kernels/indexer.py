@@ -32,8 +32,59 @@ PAGES_PER_TILE = 8
 DECODE_QUERY_ROWS = 512
 DECODE_PAGES_PER_TILE = 32
 PREFILL_QUERY_ROWS = 2048
-PREFILL_PAGES_PER_TILE = 24
+PREFILL_PAGES_PER_TILE = 32
+LEGACY_PREFILL_PAGES_PER_TILE = 24
 TOP_K_ROWS_PER_TILE = 64
+
+
+def _start_page_copies(
+    table, keys_hbm, keys, sem, first_page, last_page, pages_per_tile, unroll
+):
+    live_slots = jnp.clip(last_page - first_page + 1, 0, pages_per_tile)
+
+    def start_copy(slot, state):
+        live_mask, count = state
+        physical = table[slot]
+        valid = (
+            (slot < live_slots)
+            & (physical >= 0)
+            & (physical < keys_hbm.shape[0])
+        )
+
+        @pl.when(valid)
+        def _():
+            dst = keys.at[pl.ds(slot * PAGE_SIZE, PAGE_SIZE)]
+            pltpu.make_async_copy(keys_hbm.at[physical], dst, sem).start()
+
+        return live_mask | (valid.astype(jnp.int32) << slot), count + valid
+
+    return lax.fori_loop(
+        0,
+        pages_per_tile if unroll else live_slots,
+        start_copy,
+        (0, 0),
+        unroll=True if unroll else None,
+    )
+
+
+def _wait_for_pages(keys, sem, count):
+    # The transfers share a semaphore. The view accounts for their total
+    # size even when the occupied slots have holes.
+    copied = keys.at[pl.ds(0, count * PAGE_SIZE)]
+    pltpu.make_async_copy(copied, copied, sem).wait()
+
+
+def _mask_page_scores(page_scores, positions, first_page, live_mask):
+    slots = jnp.arange(page_scores.shape[1], dtype=jnp.int32)[None, :]
+    live = (live_mask & (1 << slots)) != 0
+    logical = first_page + slots
+    local_page = positions // PAGE_SIZE
+    # The local page is reserved independently of its token logits.
+    return jnp.where(
+        live & (logical <= local_page),
+        jnp.where(logical == local_page, jnp.inf, page_scores),
+        -jnp.inf,
+    )
 
 
 def indexer_kernel(
@@ -51,48 +102,25 @@ def indexer_kernel(
 ):
     """Gather a page tile and reduce its token scores to one max per page."""
     first_page = pl.program_id(2) * pages_per_tile
-    live_slots = jnp.clip(
-        last_page_ref[0, 0] - first_page + 1, 0, pages_per_tile
-    )
-
-    def start_copy(slot, state):
-        live_mask, count = state
-        physical = table_ref[0, slot]
-        valid = (
-            (slot < live_slots)
-            & (physical >= 0)
-            & (physical < keys_hbm_ref.shape[0])
-        )
-
-        @pl.when(valid)
-        def _():
-            dst = keys_ref.at[pl.ds(slot * PAGE_SIZE, PAGE_SIZE)]
-            pltpu.make_async_copy(keys_hbm_ref.at[physical], dst, sem).start()
-
-        return live_mask | (valid.astype(jnp.int32) << slot), count + valid
-
-    live_mask, count = lax.fori_loop(
-        0,
-        pages_per_tile if unroll_copies else live_slots,
-        start_copy,
-        (0, 0),
-        unroll=True if unroll_copies else None,
+    live_mask, count = _start_page_copies(
+        table_ref.at[0],
+        keys_hbm_ref,
+        keys_ref,
+        sem,
+        first_page,
+        last_page_ref[0, 0],
+        pages_per_tile,
+        unroll_copies,
     )
 
     def score_pages():
-        # All copies signal the same semaphore. A count-sized view accounts
-        # for the total transfer even when the occupied slots have holes.
-        copied = keys_ref.at[pl.ds(0, count * PAGE_SIZE)]
-        pltpu.make_async_copy(copied, copied, sem).wait()
+        _wait_for_pages(keys_ref, sem, count)
         logits = lax.dot_general(
             q_ref[...],
             keys_ref[...],
             NT_DIM_NUMBERS,
             preferred_element_type=jnp.float32,
         )
-        slots = jnp.arange(pages_per_tile, dtype=jnp.int32)[None, :]
-        live = (live_mask & (1 << slots)) != 0
-        logical = first_page + slots
         page_scores = jnp.concatenate(
             [
                 logits[:, start : start + PAGE_SIZE].max(axis=1, keepdims=True)
@@ -100,13 +128,8 @@ def indexer_kernel(
             ],
             axis=1,
         )
-        # Earlier pages are fully visible. The local page is reserved
-        # independently of its token logits, so causality is a page mask.
-        local_page = positions_ref[...] // PAGE_SIZE
-        return jnp.where(
-            live & (logical <= local_page),
-            jnp.where(logical == local_page, jnp.inf, page_scores),
-            -jnp.inf,
+        return _mask_page_scores(
+            page_scores, positions_ref[...], first_page, live_mask
         )
 
     scores_ref[...] = lax.cond(
@@ -114,6 +137,146 @@ def indexer_kernel(
         score_pages,
         lambda: jnp.full(scores_ref.shape, -jnp.inf, jnp.float32),
     )
+
+
+def _prefill_indexer_kernel(
+    q_ref,
+    positions_ref,
+    last_page_ref,
+    table_ref,
+    keys_hbm_ref,
+    scores_ref,
+    keys_ref,
+    sem,
+    state_ref,
+):
+    pages_per_tile = PREFILL_PAGES_PER_TILE
+    tiles_per_group = NUM_LANES // pages_per_tile
+
+    def start_tile(tile, buffer):
+        live_mask, count = _start_page_copies(
+            table_ref.at[tile, 0],
+            keys_hbm_ref,
+            keys_ref.at[buffer],
+            sem.at[buffer],
+            tile * pages_per_tile,
+            last_page_ref[0, 0],
+            pages_per_tile,
+            True,
+        )
+        state_ref[buffer, 0] = live_mask
+        state_ref[buffer, 1] = count
+
+    # The last grid axis is sequential. Across its steps, the next key tile
+    # can stay in flight while this invocation writes its aligned score slab.
+    def score_tile(part):
+        tile = pl.program_id(2) * tiles_per_group + part
+        buffer = tile & 1
+
+        @pl.when(tile == 0)
+        def _():
+            start_tile(0, 0)
+
+        live_mask = state_ref[buffer, 0]
+        count = state_ref[buffer, 1]
+
+        @pl.when(tile + 1 < table_ref.shape[0])
+        def _():
+            start_tile(tile + 1, 1 - buffer)
+
+        def score_pages():
+            keys = keys_ref.at[buffer]
+            _wait_for_pages(keys, sem.at[buffer], count)
+            # Reduce the key-token rows before transposing the compact result.
+            # This avoids the cross-lane token reduction of Q @ K.T.
+            logits = lax.dot_general(
+                keys[...],
+                q_ref[...],
+                NT_DIM_NUMBERS,
+                preferred_element_type=jnp.float32,
+            )
+            scores = logits.reshape(pages_per_tile, PAGE_SIZE, -1).max(1).T
+            return _mask_page_scores(
+                scores, positions_ref[...], tile * pages_per_tile, live_mask
+            )
+
+        slots = pl.ds(part * pages_per_tile, pages_per_tile)
+        scores_ref[:, slots] = lax.cond(
+            count > 0,
+            score_pages,
+            lambda: jnp.full(
+                (q_ref.shape[0], pages_per_tile), -jnp.inf, jnp.float32
+            ),
+        )
+
+    for part in range(tiles_per_group):
+        score_tile(part)
+
+
+def _prefill_indexer_scores(
+    q, positions, last_pages, block_table, keys, query_rows
+):
+    batch, padded_rows, index_dim = q.shape
+    page_groups = pl.cdiv(block_table.shape[1], NUM_LANES)
+    padded_pages = page_groups * NUM_LANES
+    page_tiles = padded_pages // PREFILL_PAGES_PER_TILE
+    table = jnp.pad(
+        block_table,
+        ((0, 0), (0, padded_pages - block_table.shape[1])),
+        constant_values=-1,
+    ).reshape(batch, page_tiles, 1, PREFILL_PAGES_PER_TILE)
+
+    return pl.pallas_call(
+        _prefill_indexer_kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(batch, padded_rows // query_rows, page_groups),
+            in_specs=[
+                pl.BlockSpec(
+                    (None, query_rows, index_dim),
+                    lambda request, query_tile, _: (request, query_tile, 0),
+                ),
+                pl.BlockSpec(
+                    (None, query_rows, 1),
+                    lambda request, query_tile, _: (request, query_tile, 0),
+                ),
+                pl.BlockSpec(
+                    (None, None, 1, 1),
+                    lambda request, query_tile, _: (request, query_tile, 0, 0),
+                    memory_space=pltpu.SMEM,
+                ),
+                pl.BlockSpec(
+                    (None, page_tiles, 1, PREFILL_PAGES_PER_TILE),
+                    lambda request, *_: (request, 0, 0, 0),
+                    memory_space=pltpu.SMEM,
+                ),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            out_specs=pl.BlockSpec(
+                (None, query_rows, NUM_LANES),
+                lambda request, query_tile, page_group: (
+                    request,
+                    query_tile,
+                    page_group,
+                ),
+            ),
+            scratch_shapes=(
+                pltpu.VMEM(
+                    (2, PREFILL_PAGES_PER_TILE * PAGE_SIZE, index_dim),
+                    keys.dtype,
+                ),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SMEM((2, 2), jnp.int32),
+            ),
+        ),
+        out_shape=jax.ShapeDtypeStruct(
+            (batch, padded_rows, padded_pages), jnp.float32
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel", "parallel", "arbitrary")
+        ),
+        name="msa_indexer_scores",
+    )(q, positions[..., None], last_pages, table, keys)
 
 
 def indexer_scores_pallas(
@@ -129,10 +292,11 @@ def indexer_scores_pallas(
     rows = tokens * groups
     num_pages = block_table.shape[1]
     decode = tokens == 1
-    wide_pages = DECODE_PAGES_PER_TILE if decode else PREFILL_PAGES_PER_TILE
+    wide_pages = (
+        DECODE_PAGES_PER_TILE if decode else LEGACY_PREFILL_PAGES_PER_TILE
+    )
     wide_rows = DECODE_QUERY_ROWS if decode else PREFILL_QUERY_ROWS
-    # Decode amortizes DMA setup. Prefill reuses each 24-page key tile
-    # across up to 2048 query rows on devices with enough VMEM.
+    # The wide kernels reuse each key tile across up to 2048 prefill rows.
     wide = (
         not interpret
         and index_dim == NUM_LANES
@@ -167,6 +331,18 @@ def indexer_scores_pallas(
     )
     last_pages = positions.reshape(batch, query_tiles, query_rows).max(-1)
     last_pages = (last_pages // PAGE_SIZE)[..., None, None]
+    if (
+        wide
+        and not decode
+        and NUM_LANES <= num_pages <= 4096
+        and pltpu.get_tpu_info().generation == 6
+    ):
+        scores = _prefill_indexer_scores(
+            q, positions, last_pages, block_table, index_k_cache, query_rows
+        )
+        return scores[:, :rows, :num_pages].reshape(
+            batch, tokens, groups, num_pages
+        )
     table = jnp.pad(
         block_table,
         ((0, 0), (0, page_tiles * pages_per_tile - num_pages)),
@@ -237,11 +413,24 @@ def indexer_scores_pallas(
 def indexer_top_k_pallas(scores, k, *, interpret=False):
     """Select a small ordered top-k with reductions over many rows at once."""
     shape = scores.shape
-    rows_per_tile = TOP_K_ROWS_PER_TILE
     width = shape[-1]
     padded_width = pl.cdiv(width, NUM_LANES) * NUM_LANES
     scores = scores.reshape(-1, width)
     rows = scores.shape[0]
+    rows_per_tile = TOP_K_ROWS_PER_TILE
+    if (
+        not interpret
+        and NUM_LANES <= width <= 4096
+        and pltpu.get_tpu_info().generation == 6
+    ):
+        # Reuse the reduction pipeline over more rows, with at most 2 MiB
+        # of input scores per tile.
+        max_rows = min(
+            1024 if padded_width <= 256 else 512, 512 * 1024 // padded_width
+        )
+        rows_per_tile = min(
+            max_rows, max(rows_per_tile, pl.next_power_of_2(rows))
+        )
     scores = jnp.pad(
         scores,
         ((0, -rows % rows_per_tile), (0, padded_width - width)),

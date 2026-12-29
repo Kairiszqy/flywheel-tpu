@@ -242,6 +242,47 @@ def test_indexer_top_k_matches_float_order():
     )
 
 
+@pytest.mark.skipif(INTERPRET, reason="requires the native prefill pipeline")
+def test_prefill_indexer_prefetches_across_output_groups():
+    pages, tokens, groups = 257, 513, 4
+    positions = np.full((2, tokens), -1, dtype=np.int32)
+    positions[0, :7] = [0, 31, 32, 127, 128, 255, 256]
+    positions[1, :7] = [1, 64, 95, 126, 129, 160, 256]
+    positions[:, -1] = [128, 32]
+    positions = np.where(positions >= 0, positions * PAGE_SIZE + 7, -1)
+    positions[1, 7] = pages * PAGE_SIZE
+    table = np.full((2, pages), -1, dtype=np.int32)
+    table[0, [0, 31, 32, 127, 128, 255, 256]] = [2, 1, 7, 4, 0, 3, 2]
+    table[1, [1, 32, 64, 95, 126, 129, 160, 256]] = [1, 0, 3, 4, 2, 1, 4, 0]
+    rng = np.random.default_rng(233)
+    query = rng.integers(-4, 5, (2, tokens, groups, 128)).astype(np.float32)
+    keys = rng.integers(-4, 5, (5, PAGE_SIZE, 128)).astype(np.float32)
+    expected = select_reference(query, keys, positions, table, 16)
+    actual = select_msa_blocks(
+        jnp.asarray(query, dtype=jnp.bfloat16),
+        jnp.asarray(keys, dtype=jnp.bfloat16),
+        jnp.asarray(positions),
+        jnp.asarray(table),
+        top_k=16,
+    )
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_indexer_top_k_matches_lax_across_row_and_page_tiles():
+    pattern = np.array(
+        [1.0, -0.0, np.inf, -np.inf, 0.0, np.nan, -np.nan, 2.0], np.float32
+    )
+    scores = np.resize(pattern, (513, 257))
+    scores[1, :] = -np.inf
+    scores[-1, :] = 0
+    scores[-1, [7, 128, 256]] = 1
+    scores = jnp.asarray(scores)
+    values, ids = jax.lax.top_k(scores, 16)
+    expected = jnp.where(values > -jnp.inf, ids, -1)
+    actual = indexer_top_k_pallas(scores, 16, interpret=INTERPRET)
+    np.testing.assert_array_equal(actual, expected)
+
+
 def test_msa_write_prefill_then_decode():
     rng = np.random.default_rng(781)
     table = jnp.array([[4, 2, -1], [1, 3, 0]], dtype=jnp.int32)

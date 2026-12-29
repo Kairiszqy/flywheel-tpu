@@ -67,7 +67,7 @@ def make_inputs(tokens, context):
 
 
 def trace_times(run, inputs, repeats, trace_dir):
-    """Read median device times for routing and the Pallas scorer."""
+    """Read median device times for routing, Pallas scoring, and selection."""
     with jax.profiler.trace(str(trace_dir)):
         for _ in range(repeats):
             output = run(*inputs)
@@ -88,17 +88,28 @@ def trace_times(run, inputs, repeats, trace_dir):
         for event in line.events
         if event.name.startswith("jit_select_msa_blocks")
     ]
-    scoring = [
-        event.duration_ns / 1000
+    ops = [
+        (event.name.lstrip("%").partition(" ")[0], event.duration_ns / 1000)
         for line in plane.lines
         if line.name == "XLA Ops"
         for event in line.events
-        if event.name.lstrip("%").partition(" ")[0].partition(".")[0]
-        == "msa_indexer_scores"
     ]
-    if len(routing) != repeats or len(scoring) not in (0, repeats):
-        raise RuntimeError(f"Incomplete device trace in {trace_dir}")
-    return median(routing), median(scoring) if scoring else None
+
+    def stage_time(op_name):
+        times = [
+            us for symbol, us in ops if symbol.partition(".")[0] == op_name
+        ]
+        if len(times) not in (0, repeats):
+            raise RuntimeError(f"Incomplete trace of {op_name} in {trace_dir}")
+        return median(times) if times else None
+
+    if len(routing) != repeats:
+        raise RuntimeError(f"Incomplete routing trace in {trace_dir}")
+    return (
+        median(routing),
+        stage_time("msa_indexer_scores"),
+        stage_time("msa_indexer_top_k"),
+    )
 
 
 def benchmark(tokens, context, trace_iters, trace_dir):
@@ -109,10 +120,12 @@ def benchmark(tokens, context, trace_iters, trace_dir):
     prefix = f"q{tokens}-kv{context}-"
     if trace_dir is None:
         with TemporaryDirectory(prefix=prefix) as tmp:
-            routing, scoring = trace_times(run, inputs, trace_iters, Path(tmp))
+            routing, scoring, top_k = trace_times(
+                run, inputs, trace_iters, Path(tmp)
+            )
     else:
         capture = Path(mkdtemp(prefix=prefix, dir=trace_dir))
-        routing, scoring = trace_times(run, inputs, trace_iters, capture)
+        routing, scoring, top_k = trace_times(run, inputs, trace_iters, capture)
 
     visible = sum(range(context - tokens + 1, context + 1))
     flops = 2 * M3_KV_HEADS * M3_INDEX_DIM * visible
@@ -121,9 +134,11 @@ def benchmark(tokens, context, trace_iters, trace_dir):
         if scoring is not None
         else f"{'—':>8} {'—':>13}"
     )
+    selection = f"{top_k:8.1f}" if top_k is not None else f"{'—':>8}"
     print(
         f"{tokens:>7} {context:>8} {timing['median_ms'] * 1000:>9.1f}"
-        f" {routing:>9.1f} {flops / (routing * 1e6):>13.2f} {score}",
+        f" {routing:>9.1f} {flops / (routing * 1e6):>13.2f} {score}"
+        f" {selection}",
         flush=True,
     )
 
@@ -159,7 +174,7 @@ def main():
             parser.error("use JAX_PLATFORMS=tpu for native timing")
         print(
             "  query  context   wall_us device_us route_TFLOP/s score_us"
-            " score_TFLOP/s",
+            " score_TFLOP/s  topk_us",
             flush=True,
         )
         for tokens, context in itertools.product(
