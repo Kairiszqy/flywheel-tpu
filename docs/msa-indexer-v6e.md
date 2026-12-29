@@ -2,11 +2,24 @@
 
 The baseline is commit `8b90ab1`. Benchmarks use one TPU v6e, batch size 1, 4 index query groups, 128-dimensional BF16 projections, 128 tokens per page, and ordered top-16 selection. Keys use a shuffled physical page table. Times are medians over 20 warm device samples. Useful TFLOP/s counts two FLOPs per multiply-accumulate for each causal query–key pair. The routing denominator includes scoring, selection, and the indexer's data movement.
 
-The v6e prefill path uses up to 2,048 query rows, FP32 `K @ Q.T`, and two VMEM key buffers. It reduces key-token rows before transposing the compact maxima. Each scoring output slab contains 128 consecutive logical pages and feeds the selector in row-major order. The top-k row tile is sized for the workload and bounded by a 2 MiB input score tile on this path.
+The v6e prefill path uses up to 2,048 query rows, FP32 `K @ Q.T`, and two VMEM key buffers. Each scoring output slab contains 128 consecutive logical pages.
 
-## Current 128-page tile
+## Page-major scoring and selection
 
-The current v6e key tile covers all 128 pages in an output slab. It tracks validity in four 32-bit masks and waits for all the pages in the buffer on one semaphore. At 512 query tokens and 128K context, the 128-page prototype cut indexer latency from 311.9 to 283.4 µs and increased scorer throughput from 329.8 to 378.6 TFLOP/s. The scorer used 12.5 MiB of scoped VMEM, up from 6.5 MiB. At 32K context, the same workload went from 95.1 to 86.3 µs.
+For the wide v6e prefill path with a top-k budget of at most 16, the scorer reduces each page's token scores and writes the maxima as `[batch, pages, query_rows]`. The selector reduces down the page axis in tiles of up to 256 query rows and returns the selected logical page IDs in query order. The compiled HLO passes the scorer's output directly into the selector.
+
+| Query tokens | Context tokens | Query-major indexer µs | Page-major indexer µs | Page-major scorer µs | Page-major top-k µs |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 32,768 | 31.2 | 22.9 | 14.9 | 3.8 |
+| 128 | 131,072 | 89.4 | 76.9 | 56.4 | 16.3 |
+| 512 | 32,768 | 86.3 | 64.4 | 44.2 | 15.2 |
+| 512 | 131,072 | 283.5 | 243.3 | 172.1 | 66.1 |
+
+Adding a transpose between the query-major scorer and page-major selector took 257.7 µs end to end at 512 query tokens and 128K context. The direct page-major route reached 281.9 useful TFLOP/s on that workload.
+
+## 128-page key tiles
+
+The 128-page key tile covers an entire output slab. It tracks validity in four 32-bit masks and waits for all the pages in the buffer on one semaphore. In the query-major scorer and selector, it cut latency from 311.9 to 283.4 µs at 512 query tokens and 128K context. At 32K context, the same workload went from 95.1 to 86.3 µs.
 
 Capture a single indexer run and open it in XProf on the TPU host.
 
@@ -21,7 +34,7 @@ profile=$(find "$logdir" -mindepth 1 -maxdepth 1 -type d -name 'q512-kv131072-*'
 "$HOME/xprof-nightly-env/bin/xprof" server --logdir="$profile" --port=8793 --grpc_port=50053
 ```
 
-In Kernel Viewer, select `jit_select_msa_blocks` and `msa_indexer_scores.1`.
+In Kernel Viewer, select `jit_select_msa_blocks`, then look for `msa_indexer_scores` and `msa_indexer_top_k`.
 
 ## Original 32-page production benchmark
 

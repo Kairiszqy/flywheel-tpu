@@ -26,8 +26,10 @@ from flywheel_tpu.sparse_attention.msa.common import (
     check_positions_and_table,
 )
 from flywheel_tpu.sparse_attention.msa.kernels.indexer import (
+    indexer_page_major_top_k_pallas,
     indexer_scores_pallas,
     indexer_top_k_pallas,
+    use_v6e_prefill_indexer,
 )
 
 
@@ -115,22 +117,31 @@ def select_msa_blocks(
     num_pages = block_table.shape[1]
 
     def select_paged():
+        # Use Pallas for a small selection over many score rows. The v6e
+        # scorer can pass its reduced scores to the selector in page order.
+        pallas_top_k = (
+            not interpret
+            and tokens > 1
+            and batch * tokens * groups >= 128
+            and 128 <= num_pages <= 4096
+            and top_k <= 16
+        )
+        page_major = pallas_top_k and use_v6e_prefill_indexer(
+            index_q, num_pages, interpret=interpret
+        )
         scores = indexer_scores_pallas(
             index_q,
             index_k_cache,
             query_positions,
             block_table,
             interpret=interpret,
+            page_major=page_major,
         )
-        # The reduction kernel amortizes dispatch across many score rows
-        # when the requested selection is small.
-        if (
-            not interpret
-            and tokens > 1
-            and batch * tokens * groups >= 128
-            and 128 <= num_pages <= 4096
-            and top_k <= 16
-        ):
+        if page_major:
+            return indexer_page_major_top_k_pallas(scores, top_k).reshape(
+                batch, tokens, groups, top_k
+            )
+        if pallas_top_k:
             return indexer_top_k_pallas(scores, top_k)
         return _select_top_k(scores, top_k)
 

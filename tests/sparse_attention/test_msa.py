@@ -16,6 +16,7 @@
 
 import jax
 import jax.numpy as jnp
+from jax.experimental.pallas import tpu as pltpu
 import numpy as np
 import pytest
 
@@ -24,7 +25,10 @@ from flywheel_tpu.sparse_attention.msa.cache_write import msa_cache_write
 from flywheel_tpu.sparse_attention.msa.common import PAGE_SIZE
 from flywheel_tpu.sparse_attention.msa.decode import flash_msa_decode
 from flywheel_tpu.sparse_attention.msa.indexer import select_msa_blocks
-from flywheel_tpu.sparse_attention.msa.kernels.indexer import indexer_top_k_pallas
+from flywheel_tpu.sparse_attention.msa.kernels.indexer import (
+    indexer_page_major_top_k_pallas,
+    indexer_top_k_pallas,
+)
 from flywheel_tpu.sparse_attention.msa.prefill import flash_msa_prefill
 from tests.sparse_attention.msa_reference import (
     attention_reference,
@@ -32,6 +36,7 @@ from tests.sparse_attention.msa_reference import (
 )
 
 INTERPRET = jax.default_backend() != "tpu"
+V6E = not INTERPRET and pltpu.get_tpu_info().generation == 6
 
 
 def check_forward(args, top_k, output, sm_scale=None):
@@ -243,7 +248,8 @@ def test_indexer_top_k_matches_float_order():
 
 
 @pytest.mark.skipif(INTERPRET, reason="requires the native prefill pipeline")
-def test_prefill_indexer_prefetches_across_output_groups():
+@pytest.mark.parametrize("top_k", [16, 17])
+def test_prefill_indexer_prefetches_across_output_groups(top_k):
     pages, tokens, groups = 257, 513, 4
     positions = np.full((2, tokens), -1, dtype=np.int32)
     positions[0, :11] = [0, 31, 32, 63, 64, 95, 96, 127, 128, 255, 256]
@@ -258,29 +264,48 @@ def test_prefill_indexer_prefetches_across_output_groups():
     rng = np.random.default_rng(233)
     query = rng.integers(-4, 5, (2, tokens, groups, 128)).astype(np.float32)
     keys = rng.integers(-4, 5, (5, PAGE_SIZE, 128)).astype(np.float32)
-    expected = select_reference(query, keys, positions, table, 16)
+    expected = select_reference(query, keys, positions, table, top_k)
     actual = select_msa_blocks(
         jnp.asarray(query, dtype=jnp.bfloat16),
         jnp.asarray(keys, dtype=jnp.bfloat16),
         jnp.asarray(positions),
         jnp.asarray(table),
-        top_k=16,
+        top_k=top_k,
     )
     np.testing.assert_array_equal(actual, expected)
 
 
-def test_indexer_top_k_matches_lax_across_row_and_page_tiles():
+@pytest.mark.parametrize(
+    "page_major,pages",
+    [
+        (False, 257),
+        pytest.param(
+            True,
+            257,
+            marks=pytest.mark.skipif(not V6E, reason="requires TPU v6e"),
+        ),
+        pytest.param(
+            True,
+            4096,
+            marks=pytest.mark.skipif(not V6E, reason="requires TPU v6e"),
+        ),
+    ],
+)
+def test_indexer_top_k_matches_lax_across_row_and_page_tiles(page_major, pages):
     pattern = np.array(
         [1.0, -0.0, np.inf, -np.inf, 0.0, np.nan, -np.nan, 2.0], np.float32
     )
-    scores = np.resize(pattern, (513, 257))
+    scores = np.resize(pattern, (513, pages))
     scores[1, :] = -np.inf
     scores[-1, :] = 0
-    scores[-1, [7, 128, 256]] = 1
+    scores[-1, [7, 128, 256, pages - 1]] = 1
     scores = jnp.asarray(scores)
     values, ids = jax.lax.top_k(scores, 16)
     expected = jnp.where(values > -jnp.inf, ids, -1)
-    actual = indexer_top_k_pallas(scores, 16, interpret=INTERPRET)
+    if page_major:
+        actual = indexer_page_major_top_k_pallas(scores.T[None], 16)[0]
+    else:
+        actual = indexer_top_k_pallas(scores, 16, interpret=INTERPRET)
     np.testing.assert_array_equal(actual, expected)
 
 

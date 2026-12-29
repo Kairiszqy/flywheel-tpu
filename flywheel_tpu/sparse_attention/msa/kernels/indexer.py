@@ -35,8 +35,23 @@ PREFILL_QUERY_ROWS = 2048
 PREFILL_PAGES_PER_TILE = 128
 LEGACY_PREFILL_PAGES_PER_TILE = 24
 TOP_K_ROWS_PER_TILE = 64
+PAGE_MAJOR_TOP_K_ROWS_PER_TILE = 256
 PAGE_MASK_BITS = 32
 PREFILL_MASK_WORDS = PREFILL_PAGES_PER_TILE // PAGE_MASK_BITS
+
+
+def use_v6e_prefill_indexer(index_q, num_pages, *, interpret):
+    """Whether these shapes use the v6e double-buffered prefill scorer."""
+    _, tokens, groups, index_dim = index_q.shape
+    return (
+        not interpret
+        and tokens > 1
+        and tokens * groups >= MAX_QUERY_ROWS
+        and index_dim == NUM_LANES
+        and NUM_LANES <= num_pages <= 4096
+        and (tpu := pltpu.get_tpu_info()).generation == 6
+        and tpu.vmem_capacity_bytes >= 32 * 1024**2
+    )
 
 
 def _start_page_copies(
@@ -76,8 +91,11 @@ def _wait_for_pages(keys, sem, count):
     pltpu.make_async_copy(copied, copied, sem).wait()
 
 
-def _mask_page_scores(page_scores, positions, first_page, live_mask):
-    slots = jnp.arange(page_scores.shape[1], dtype=jnp.int32)[None, :]
+def _mask_page_scores(
+    page_scores, positions, first_page, live_mask, *, page_axis=1
+):
+    slots = jnp.arange(page_scores.shape[page_axis], dtype=jnp.int32)
+    slots = jnp.expand_dims(slots, 1 - page_axis)
     live = (live_mask & (1 << slots)) != 0
     logical = first_page + slots
     local_page = positions // PAGE_SIZE
@@ -151,6 +169,8 @@ def _prefill_indexer_kernel(
     keys_ref,
     sem,
     state_ref,
+    *,
+    page_major,
 ):
     def start_tile(tile, buffer):
         count = 0
@@ -193,28 +213,37 @@ def _prefill_indexer_kernel(
     def score_pages():
         keys = keys_ref.at[buffer]
         _wait_for_pages(keys, sem.at[buffer], count)
-        # Reduce the key-token rows before transposing the compact result.
+        # Reduce key-token rows and keep pages on that axis for page-major
+        # selection. Callers that need query-major scores use the other layout.
         logits = lax.dot_general(
             keys[...],
             q_ref[...],
             NT_DIM_NUMBERS,
             preferred_element_type=jnp.float32,
         )
-        scores = logits.reshape(PREFILL_PAGES_PER_TILE, PAGE_SIZE, -1).max(1).T
+        scores = logits.reshape(PREFILL_PAGES_PER_TILE, PAGE_SIZE, -1).max(1)
         positions = positions_ref[...]
+        page_axis = 0 if page_major else 1
+        if page_major:
+            positions = positions.T
+        else:
+            scores = scores.T
         return jnp.concatenate(
             [
                 _mask_page_scores(
-                    scores[:, start : start + PAGE_MASK_BITS],
+                    lax.slice_in_dim(
+                        scores, start, start + PAGE_MASK_BITS, axis=page_axis
+                    ),
                     positions,
                     tile * PREFILL_PAGES_PER_TILE + start,
                     mask,
+                    page_axis=page_axis,
                 )
                 for start, mask in zip(
                     range(0, PREFILL_PAGES_PER_TILE, PAGE_MASK_BITS), masks
                 )
             ],
-            axis=1,
+            axis=page_axis,
         )
 
     scores_ref[...] = lax.cond(
@@ -225,7 +254,7 @@ def _prefill_indexer_kernel(
 
 
 def _prefill_indexer_scores(
-    q, positions, last_pages, block_table, keys, query_rows
+    q, positions, last_pages, block_table, keys, query_rows, *, page_major
 ):
     batch, padded_rows, index_dim = q.shape
     page_tiles = pl.cdiv(block_table.shape[1], PREFILL_PAGES_PER_TILE)
@@ -236,8 +265,29 @@ def _prefill_indexer_scores(
         constant_values=-1,
     ).reshape(batch, page_tiles, 1, PREFILL_PAGES_PER_TILE)
 
+    if page_major:
+        output_shape = (batch, padded_pages, padded_rows)
+        output_spec = pl.BlockSpec(
+            (None, PREFILL_PAGES_PER_TILE, query_rows),
+            lambda request, query_tile, page_tile: (
+                request,
+                page_tile,
+                query_tile,
+            ),
+        )
+    else:
+        output_shape = (batch, padded_rows, padded_pages)
+        output_spec = pl.BlockSpec(
+            (None, query_rows, PREFILL_PAGES_PER_TILE),
+            lambda request, query_tile, page_tile: (
+                request,
+                query_tile,
+                page_tile,
+            ),
+        )
+
     return pl.pallas_call(
-        _prefill_indexer_kernel,
+        functools.partial(_prefill_indexer_kernel, page_major=page_major),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
             grid=(batch, padded_rows // query_rows, page_tiles),
@@ -262,14 +312,7 @@ def _prefill_indexer_scores(
                 ),
                 pl.BlockSpec(memory_space=pltpu.HBM),
             ],
-            out_specs=pl.BlockSpec(
-                (None, query_rows, PREFILL_PAGES_PER_TILE),
-                lambda request, query_tile, page_tile: (
-                    request,
-                    query_tile,
-                    page_tile,
-                ),
-            ),
+            out_specs=output_spec,
             scratch_shapes=(
                 pltpu.VMEM(
                     (2, PREFILL_PAGES_PER_TILE * PAGE_SIZE, index_dim),
@@ -279,9 +322,7 @@ def _prefill_indexer_scores(
                 pltpu.SMEM((2, PREFILL_MASK_WORDS + 1), jnp.int32),
             ),
         ),
-        out_shape=jax.ShapeDtypeStruct(
-            (batch, padded_rows, padded_pages), jnp.float32
-        ),
+        out_shape=jax.ShapeDtypeStruct(output_shape, jnp.float32),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "parallel", "arbitrary")
         ),
@@ -296,8 +337,13 @@ def indexer_scores_pallas(
     block_table: jax.Array,
     *,
     interpret: bool,
+    page_major: bool = False,
 ) -> jax.Array:
-    """Return FP32 causal max scores indexed by logical page."""
+    """Return FP32 causal max scores indexed by logical page.
+
+    With page_major, return [batch, pages, tokens * groups] on v6e prefill.
+    Otherwise, return [batch, tokens, groups, pages].
+    """
     batch, tokens, groups, index_dim = index_q.shape
     rows = tokens * groups
     num_pages = block_table.shape[1]
@@ -341,18 +387,23 @@ def indexer_scores_pallas(
     )
     last_pages = positions.reshape(batch, query_tiles, query_rows).max(-1)
     last_pages = (last_pages // PAGE_SIZE)[..., None, None]
-    if (
-        wide
-        and not decode
-        and NUM_LANES <= num_pages <= 4096
-        and pltpu.get_tpu_info().generation == 6
-    ):
+    if use_v6e_prefill_indexer(index_q, num_pages, interpret=interpret):
         scores = _prefill_indexer_scores(
-            q, positions, last_pages, block_table, index_k_cache, query_rows
+            q,
+            positions,
+            last_pages,
+            block_table,
+            index_k_cache,
+            query_rows,
+            page_major=page_major,
         )
+        if page_major:
+            return scores[:, :num_pages, :rows]
         return scores[:, :rows, :num_pages].reshape(
             batch, tokens, groups, num_pages
         )
+    if page_major:
+        raise ValueError("Page-major scores require the v6e prefill scorer.")
     table = jnp.pad(
         block_table,
         ((0, 0), (0, page_tiles * pages_per_tile - num_pages)),
@@ -420,6 +471,37 @@ def indexer_scores_pallas(
     )
 
 
+def _top_k_kernel(scores_ref, result_ref, *, k, page_axis):
+    padded_width = scores_ref.shape[page_axis]
+    pages = jnp.expand_dims(
+        jnp.arange(padded_width, dtype=jnp.int32), 1 - page_axis
+    )
+    ranks = jnp.expand_dims(jnp.arange(k, dtype=jnp.int32), 1 - page_axis)
+    bits = lax.bitcast_convert_type(scores_ref[...], jnp.int32)
+    # Signed integer order on these keys matches XLA's float total order,
+    # including the order of signed zeros. NaNs occupy their sorted slots
+    # and are mapped to -1 by the same validity rule as the XLA path.
+    keys = bits ^ jnp.where(bits < 0, 0x7FFF_FFFF, 0)
+    pos_inf = lax.bitcast_convert_type(jnp.float32(jnp.inf), jnp.int32)
+    masked_key = jnp.iinfo(jnp.int32).min
+
+    def extract(rank, state):
+        remaining, selected = state
+        best = remaining.max(axis=page_axis, keepdims=True)
+        # Resolve ties by logical page, including across vector tiles.
+        page = jnp.where(remaining == best, pages, padded_width).min(
+            axis=page_axis, keepdims=True
+        )
+        remaining = jnp.where(pages == page, masked_key, remaining)
+        picked = jnp.where((best > ~pos_inf) & (best <= pos_inf), page, -1)
+        return remaining, jnp.where(ranks == rank, picked, selected)
+
+    _, selected = lax.fori_loop(
+        0, k, extract, (keys, jnp.full(result_ref.shape, -1, jnp.int32))
+    )
+    result_ref[...] = selected
+
+
 def indexer_top_k_pallas(scores, k, *, interpret=False):
     """Select a small ordered top-k with reductions over many rows at once."""
     shape = scores.shape
@@ -447,38 +529,8 @@ def indexer_top_k_pallas(scores, k, *, interpret=False):
         constant_values=-jnp.inf,
     )
 
-    def select_rows(scores_ref, result_ref):
-        pages = jnp.arange(padded_width, dtype=jnp.int32)[None, :]
-        ranks = jnp.arange(k, dtype=jnp.int32)[None, :]
-        bits = lax.bitcast_convert_type(scores_ref[...], jnp.int32)
-        # Signed integer order on these keys matches XLA's float total order,
-        # including the order of signed zeros. NaNs occupy their sorted slots
-        # and are mapped to -1 by the same validity rule as the XLA path.
-        keys = bits ^ jnp.where(bits < 0, 0x7FFF_FFFF, 0)
-        pos_inf = lax.bitcast_convert_type(jnp.float32(jnp.inf), jnp.int32)
-        masked_key = jnp.iinfo(jnp.int32).min
-
-        def extract(rank, state):
-            remaining, selected = state
-            best = remaining.max(axis=1, keepdims=True)
-            # Resolve ties by logical page, including across vector tiles.
-            page = jnp.where(remaining == best, pages, padded_width).min(
-                axis=1, keepdims=True
-            )
-            remaining = jnp.where(pages == page, masked_key, remaining)
-            picked = jnp.where((best > ~pos_inf) & (best <= pos_inf), page, -1)
-            return remaining, jnp.where(ranks == rank, picked, selected)
-
-        _, selected = lax.fori_loop(
-            0,
-            k,
-            extract,
-            (keys, jnp.full((rows_per_tile, k), -1, jnp.int32)),
-        )
-        result_ref[...] = selected
-
     selected = pl.pallas_call(
-        select_rows,
+        functools.partial(_top_k_kernel, k=k, page_axis=1),
         grid=(scores.shape[0] // rows_per_tile,),
         in_specs=(
             pl.BlockSpec((rows_per_tile, padded_width), lambda i: (i, 0)),
@@ -490,3 +542,38 @@ def indexer_top_k_pallas(scores, k, *, interpret=False):
         name="msa_indexer_top_k",
     )(scores)
     return selected[:rows].reshape(*shape[:-1], k)
+
+
+def indexer_page_major_top_k_pallas(scores, k):
+    """Select ordered top-k from [batch, pages, rows] for v6e prefill."""
+    batch, num_pages, rows = scores.shape
+    padded_pages = pl.cdiv(num_pages, NUM_LANES) * NUM_LANES
+    rows_per_tile = min(
+        PAGE_MAJOR_TOP_K_ROWS_PER_TILE, max(NUM_LANES, pl.next_power_of_2(rows))
+    )
+    padded_rows = pl.cdiv(rows, rows_per_tile) * rows_per_tile
+    scores = jnp.pad(
+        scores,
+        ((0, 0), (0, padded_pages - num_pages), (0, padded_rows - rows)),
+        constant_values=-jnp.inf,
+    )
+    selected = pl.pallas_call(
+        functools.partial(_top_k_kernel, k=k, page_axis=0),
+        grid=(batch, padded_rows // rows_per_tile),
+        in_specs=(
+            pl.BlockSpec(
+                (None, padded_pages, rows_per_tile),
+                lambda request, row_tile: (request, 0, row_tile),
+            ),
+        ),
+        out_specs=pl.BlockSpec(
+            (None, k, rows_per_tile),
+            lambda request, row_tile: (request, 0, row_tile),
+        ),
+        out_shape=jax.ShapeDtypeStruct((batch, k, padded_rows), jnp.int32),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel", "parallel")
+        ),
+        name="msa_indexer_top_k",
+    )(scores)
+    return selected[:, :, :rows].swapaxes(1, 2)
