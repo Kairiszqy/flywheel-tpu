@@ -496,8 +496,16 @@ def _top_k_kernel(scores_ref, result_ref, *, k, page_axis):
         picked = jnp.where((best > ~pos_inf) & (best <= pos_inf), page, -1)
         return remaining, jnp.where(ranks == rank, picked, selected)
 
+    # On v6e, exposing successive ranks to the scheduler reduces the cost
+    # of carrying the page-major score tile across loop iterations. Bound
+    # code growth to the measured top-16 prefill shapes.
+    unroll = page_axis == 0 and k == 16 and padded_width <= 1024
     _, selected = lax.fori_loop(
-        0, k, extract, (keys, jnp.full(result_ref.shape, -1, jnp.int32))
+        0,
+        k,
+        extract,
+        (keys, jnp.full(result_ref.shape, -1, jnp.int32)),
+        unroll=unroll,
     )
     result_ref[...] = selected
 

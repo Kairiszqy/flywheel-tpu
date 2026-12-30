@@ -286,6 +286,11 @@ def test_prefill_indexer_prefetches_across_output_groups(top_k):
         ),
         pytest.param(
             True,
+            1024,
+            marks=pytest.mark.skipif(not V6E, reason="requires TPU v6e"),
+        ),
+        pytest.param(
+            True,
             4096,
             marks=pytest.mark.skipif(not V6E, reason="requires TPU v6e"),
         ),
@@ -297,6 +302,9 @@ def test_indexer_top_k_matches_lax_across_row_and_page_tiles(page_major, pages):
     )
     scores = np.resize(pattern, (513, pages))
     scores[1, :] = -np.inf
+    # Adjacent FP32 values and ties across page tiles exercise all 16 ranks.
+    scores[2, :] = 1
+    scores[2, ::31] = np.nextafter(np.float32(1), np.float32(2))
     scores[-1, :] = 0
     scores[-1, [7, 128, 256, pages - 1]] = 1
     scores = jnp.asarray(scores)

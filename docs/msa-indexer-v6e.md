@@ -1,10 +1,39 @@
 # MiniMax-M3 indexer tuning on TPU v6e
 
-The baseline is commit `8b90ab1`. Benchmarks use one TPU v6e, batch size 1, 4 index query groups, 128-dimensional BF16 projections, 128 tokens per page, and ordered top-16 selection. Keys use a shuffled physical page table. Times are medians over 20 warm device samples. Useful TFLOP/s counts two FLOPs per multiply-accumulate for each causal query–key pair. The routing denominator includes scoring, selection, and the indexer's data movement.
+The original tuning baseline is commit `8b90ab1`. Benchmarks use one TPU v6e, batch size 1, 4 index query groups, 128-dimensional BF16 projections, 128 tokens per page, and ordered top-16 selection. Keys use a shuffled physical page table. Times are medians over 20 warm device samples. Useful TFLOP/s counts two FLOPs per multiply-accumulate for each causal query–key pair. The routing denominator includes scoring, selection, and the indexer's data movement.
 
 The v6e prefill path uses up to 2,048 query rows, FP32 `K @ Q.T`, and two VMEM key buffers. Each scoring output slab contains 128 consecutive logical pages.
 
-## Page-major scoring and selection
+## Unrolling page-major top-16
+
+The selector now unrolls the 16 exact rank extractions for v6e prefill with up to 1,024 padded pages. The score order, lowest-page tie break, masking and local-page reservation are unchanged. Longer contexts, other top-k budgets and decode keep their previous loops or implementations.
+
+The control is commit `13441ad`. Each row compares medians from 20 warm interleaved device samples per variant on the same inputs. The full ordered IDs were checked against the control on both ordinary and invalid-page inputs. Sampled queries on the latter were also checked against the NumPy reference.
+
+| Queries | Context | Top-k µs before → after | Indexer µs before → after | New useful TFLOP/s | Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 32,768 | 1.03 → 0.95 | 13.23 → 13.16 | 81.6 | 1.005× |
+| 32 | 131,072 | 4.08 → 3.06 | 36.11 → 35.06 | 122.5 | 1.030× |
+| 128 | 32,768 | 3.80 → 2.87 | 22.89 → 22.03 | 194.6 | 1.039× |
+| 128 | 131,072 | 16.35 → 10.57 | 77.00 → 71.38 | 240.6 | 1.079× |
+| 512 | 32,768 | 15.18 → 11.37 | 64.53 → 60.71 | 280.8 | 1.063× |
+| 512 | 131,072 | 66.13 → 42.02 | 243.33 → 219.54 | 312.4 | 1.108× |
+| 1,024 | 32,768 | 30.58 → 22.91 | 122.59 → 114.90 | 294.4 | 1.067× |
+| 1,024 | 131,072 | 132.77 → 84.50 | 481.85 → 433.92 | 315.5 | 1.110× |
+
+At 512 queries and 128K context, unrolling 2, 4, 8 and 16 rounds per loop iteration took 56.8, 52.5, 49.9 and 42.0 µs for selection. Pre-sorting groups of two or four pages required extra score and ID updates and took 68.8–76.3 µs. Unrolling the streaming union selector gave 232.2 µs end to end at its best tested row size. With separate kernels, 512 rows per selector tile saved another 1.2 µs at the primary shape but nearly doubled scoped VMEM from 4.37 to 8.39 MiB. The default keeps 256 rows.
+
+XProf Kernel Viewer reported 43.8% → 91.1% static VPU instruction-slot occupancy and 5.17 → 4.37 MiB scoped VMEM for the selector. The compiled body grew from 1,774 to 9,251 bundles. Static spill/fill bundles grew from 1,643/1,988 to 5,050/12,372, with all 16 ranks now in the body. These counts cannot be compared as runtime memory transfers. The larger program is why the optimization has a width limit.
+
+### Interpreting the compute roof
+
+[Google's TPU v6e specifications](https://docs.cloud.google.com/tpu/docs/v6e) list two 256 × 256 MXUs, 918 BF16 TFLOP/s and 1,638 GB/s HBM bandwidth. For the 512-query, 128K case, the useful causal dot count is 68.59 GFLOP. Reading the 32 MiB key payload once gives about 2,044 FLOP per key byte, above the chip's 560 FLOP/byte ridge. This simple model omits matrix shape, page reductions and selection.
+
+A separate dense Pallas probe used eight contiguous key tiles of 16,384 tokens, 2,048 query rows, BF16 inputs, FP32 dot outputs and a maximum over each 128-token page. It omitted the indirect gather, masking and selection. With independent random inputs of width 128 it took 158.14 µs (434.5 dense TFLOP/s). Width 256 took 163.10 µs (842.7 dense TFLOP/s) for twice the arithmetic. The nearly equal times are consistent with underfilling a 256-wide MXU along the contraction dimension. Padding the real inputs to 256 with zero query columns took 172.47 µs versus 172.14 µs and added no useful work. Changing the reduction tree also left latency near 172 µs.
+
+The production scorer reaches about 398 useful TFLOP/s, or 92% of the width-128 dense probe. This ratio compares two kernels and uses a slightly smaller causal FLOP count for production. It does not measure MXU utilization. The indexer also spends about 42 µs selecting pages and 5 µs in other operations. The same useful dot count divided by the complete latency measures routing efficiency.
+
+## Previous page-major scoring and selection
 
 For the wide v6e prefill path with a top-k budget of at most 16, the scorer reduces each page's token scores and writes the maxima as `[batch, pages, query_rows]`. The selector reduces down the page axis in tiles of up to 256 query rows and returns the selected logical page IDs in query order. The compiled HLO passes the scorer's output directly into the selector.
 
