@@ -19,6 +19,7 @@ import functools
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax.experimental.pallas import tpu as pltpu
 
 from flywheel_tpu.core.tpu import BF16_TILE_ROWS, NUM_LANES
 from flywheel_tpu.sparse_attention.msa.common import (
@@ -26,6 +27,7 @@ from flywheel_tpu.sparse_attention.msa.common import (
     check_positions_and_table,
 )
 from flywheel_tpu.sparse_attention.msa.kernels.indexer import (
+    indexer_decode_paged_pallas,
     indexer_page_major_top_k_pallas,
     indexer_scores_pallas,
     indexer_top_k_pallas,
@@ -53,7 +55,7 @@ def _decode_contiguous(
     scores = logits.reshape(queries.shape[0], physical_pages, PAGE_SIZE).max(-1)
     page_ids = block_table[0]
     valid = (page_ids >= 0) & (page_ids < physical_pages)
-    scores = jnp.take(scores, jnp.clip(page_ids, 0, physical_pages - 1), axis=1)
+    scores = scores[:, jnp.clip(page_ids, 0, physical_pages - 1)]
     logical = jnp.arange(page_ids.size, dtype=jnp.int32)
     local = query_positions[0, 0] // PAGE_SIZE
     scores = jnp.where(
@@ -152,18 +154,37 @@ def select_msa_blocks(
         and groups <= BF16_TILE_ROWS
         and index_dim == NUM_LANES
         and num_pages >= 128
-        and physical_pages <= num_pages
     ):
         local = query_positions[0, 0] // PAGE_SIZE
-        # Preserve causal DMA pruning when the visible prefix is short.
-        scan_cache = (local + 1 >= (physical_pages + 1) // 2) & (
-            local < num_pages
+        bounded_decode = (
+            num_pages <= 4096 and pltpu.get_tpu_info().generation == 6
         )
+        paged_decode = select_paged
+        if bounded_decode:
+
+            def select_visible():
+                scores = indexer_decode_paged_pallas(
+                    index_q, index_k_cache, local, block_table
+                )
+                return _select_top_k(scores, top_k)
+
+            if physical_pages > num_pages or physical_pages == num_pages <= 256:
+                return select_visible()
+            paged_decode = select_visible
+        elif physical_pages > num_pages:
+            return select_paged()
+
+        # With matching cache and table capacities, the paged scan crosses
+        # over to the physical scan near three quarters on v6e.
+        scan_threshold = (physical_pages + 1) // 2
+        if bounded_decode and physical_pages == num_pages:
+            scan_threshold = (3 * physical_pages + 3) // 4
+        scan_cache = (local + 1 >= scan_threshold) & (local < num_pages)
         return lax.cond(
             scan_cache,
             lambda: _decode_contiguous(
                 index_q, index_k_cache, query_positions, block_table, top_k
             ),
-            select_paged,
+            paged_decode,
         )
     return select_paged()

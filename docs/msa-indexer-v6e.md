@@ -163,7 +163,29 @@ The initial attempt to place a 24-page block directly in the output row layout f
 
 The 32-page Kernel Viewer capture reports 65.8% MXU slots and 8.2% XLU slots, versus 39.2% and 81.7% for the original scorer. It shows 8,796 spill and 7,139 fill bundles across a statically unrolled four-subtile group. The original scorer had 11,522 and 11,125 in a one-tile body. These percentages describe compiler scheduling only.
 
-## Decode
+## Single-token decode
+
+The v6e paged decode scorer runs a loop bounded by the last visible logical page. It overlaps the next 32-page gather with scoring of the current tile using two VMEM key buffers. The kernel reduces FP32 KQ logits to page maxima, reserves the local page and returns the compact scores to the existing ordered selector.
+
+For matching cache and table sizes of up to 256 pages, this path also handles full caches. For larger matching sizes it switches to the contiguous physical scan when at least three quarters of the pages are visible. A physical page pool larger than the logical table uses the paged scan on the optimized v6e shapes.
+
+These paired measurements use one query token, four groups, BF16 index width 128, top-16 and a shuffled physical page table. Latencies are medians from 20 warm device runs per variant. Throughput counts useful scoring FLOPs for the visible prefix and includes the entire indexer.
+
+| Cache capacity | Visible prefix | Before µs | After µs | After TFLOP/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 32,768 | 4,096 | 16.87 | 5.54 | 0.76 |
+| 32,768 | 32,768 | 13.17 | 12.36 | 2.71 |
+| 131,072 | 4,096 | 30.55 | 6.52 | 0.64 |
+| 131,072 | 32,768 | 40.88 | 13.45 | 2.49 |
+| 131,072 | 65,536 | 33.19 | 21.30 | 3.15 |
+| 131,072 | 81,920 | 33.16 | 25.23 | 3.32 |
+| 131,072 | 131,072 | 32.74 | 32.20 | 4.17 |
+
+At full 128K context, the contiguous scoring fusion still takes about 24 µs to scan 32 MiB of keys. Explicit tiling of this scan gave no consistent improvement. At 4K visible in the same cache, the old paged kernel spent about 19 µs walking its capacity-sized grid. The new kernel executes one 32-page tile.
+
+With a physical pool twice the size of the logical table and shuffled page IDs across that pool, the 32K full-prefix case improved from 23.34 to 12.09 µs. The 128K full-prefix case improved from 71.28 to 35.96 µs. Both cases use the paged path.
+
+## Earlier decode experiments
 
 | Context | Visible prefix | Variant | Scorer µs | Scorer TFLOP/s | Top-k µs | Total µs | Speedup |
 | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
@@ -180,7 +202,7 @@ The 32-page Kernel Viewer capture reports 65.8% MXU slots and 8.2% XLU slots, ve
 | 131,072 | 4,096 | KQ contiguous branch | 18.6 | 0.23 | 2.2 | 29.8 | 1.00 |
 | 131,072 | 4,096 | Paged-only | 18.6 | 0.23 | 2.2 | 26.8 | 1.11 |
 
-Decode score and selector values come from the corresponding fused XLA ops or the paged scorer. The KQ contiguous experiment provided no decode speedup. Removing the conditional sped up the short-prefix experiment, but always using paged scoring was substantially slower for a full cache. Production keeps its dynamic choice between the contiguous and paged paths.
+Decode score and selector values come from the corresponding fused XLA ops or the paged scorer. The KQ contiguous experiment provided no decode speedup. Removing the conditional sped up the short-prefix experiment, but always using the earlier paged scorer was substantially slower for a full cache.
 
 ## Correctness and reproduction
 

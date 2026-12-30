@@ -317,6 +317,39 @@ def test_indexer_top_k_matches_lax_across_row_and_page_tiles(page_major, pages):
     np.testing.assert_array_equal(actual, expected)
 
 
+@pytest.mark.skipif(not V6E, reason="requires TPU v6e")
+@pytest.mark.parametrize(
+    "pages,physical_pages", [(131, 131), (131, 267), (289, 289)]
+)
+def test_decode_indexer_visible_page_tiles(pages, physical_pages):
+    rng = np.random.default_rng(53)
+    q = jnp.asarray(rng.normal(size=(1, 1, 4, 128)), dtype=jnp.bfloat16)
+    keys = jnp.asarray(
+        rng.normal(size=(physical_pages, PAGE_SIZE, 128)), dtype=jnp.bfloat16
+    )
+    table = np.full((1, pages), -1, dtype=np.int32)
+    table[0, :19] = rng.permutation(physical_pages)[:19]
+    table[0, 5] = physical_pages
+    table[0, 7] = table[0, 8]
+    table[0, [31, 32, 99, pages - 1]] = [1, 2, 3, 4]
+    # Exercise empty tiles between valid pages, a partial last tile, and
+    # a local page at either side of a tile boundary.
+    for page in (-1, 31, 32, 98, 99, pages - 1, pages):
+        pos = np.array([[page * PAGE_SIZE + 11]], dtype=np.int32)
+        for query in (q, jnp.zeros_like(q)):
+            expected = select_reference(
+                np.asarray(query, dtype=np.float32),
+                np.asarray(keys, dtype=np.float32),
+                pos,
+                table,
+                16,
+            )
+            actual = select_msa_blocks(
+                query, keys, jnp.asarray(pos), jnp.asarray(table), top_k=16
+            )
+            np.testing.assert_array_equal(actual, expected)
+
+
 def test_msa_write_prefill_then_decode():
     rng = np.random.default_rng(781)
     table = jnp.array([[4, 2, -1], [1, 3, 0]], dtype=jnp.int32)

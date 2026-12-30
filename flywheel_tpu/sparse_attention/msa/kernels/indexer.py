@@ -22,7 +22,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from flywheel_tpu.core.tpu import NUM_LANES
+from flywheel_tpu.core.tpu import NUM_LANES, NUM_SUBLANES
 from flywheel_tpu.softmax_attention.config import NT_DIM_NUMBERS
 from flywheel_tpu.sparse_attention.msa.common import PAGE_SIZE
 
@@ -157,6 +157,97 @@ def indexer_kernel(
         score_pages,
         lambda: jnp.full(scores_ref.shape, -jnp.inf, jnp.float32),
     )
+
+
+def _decode_paged_kernel(
+    local_ref, table_ref, q_ref, keys_hbm_ref, scores_ref, keys_ref, sem
+):
+    """Gather only the visible page tiles with one tile of DMA lookahead."""
+    pages_per_tile = DECODE_PAGES_PER_TILE
+    local = local_ref[0]
+    tiles = (local + pages_per_tile) // pages_per_tile
+    slots = jnp.arange(pages_per_tile, dtype=jnp.int32)[:, None]
+    scores_ref[...] = jnp.full(scores_ref.shape, -jnp.inf, jnp.float32)
+
+    def start_tile(tile, buffer):
+        first_page = tile * pages_per_tile
+        return _start_page_copies(
+            table_ref.at[pl.ds(first_page, pages_per_tile)],
+            keys_hbm_ref,
+            keys_ref.at[buffer],
+            sem.at[buffer],
+            first_page,
+            local,
+            pages_per_tile,
+            True,
+        )
+
+    def score_tile(tile, state):
+        mask, count = state
+        buffer = tile & 1
+        next_state = lax.cond(
+            tile + 1 < tiles,
+            lambda: start_tile(tile + 1, 1 - buffer),
+            lambda: (0, 0),
+        )
+
+        @pl.when(count > 0)
+        def _():
+            _wait_for_pages(keys_ref.at[buffer], sem.at[buffer], count)
+            logits = lax.dot_general(
+                keys_ref[buffer],
+                q_ref[...],
+                NT_DIM_NUMBERS,
+                preferred_element_type=jnp.float32,
+            )
+            scores = logits.reshape(pages_per_tile, PAGE_SIZE, -1).max(1)
+            first_page = tile * pages_per_tile
+            live = (mask & (1 << slots)) != 0
+            scores_ref[pl.ds(first_page, pages_per_tile)] = jnp.where(
+                live,
+                jnp.where(first_page + slots == local, jnp.inf, scores),
+                -jnp.inf,
+            )
+
+        return next_state
+
+    @pl.when(tiles > 0)
+    def _():
+        lax.fori_loop(0, tiles, score_tile, start_tile(0, 0))
+
+
+def indexer_decode_paged_pallas(index_q, keys, local, block_table):
+    """Score one decode query across its visible logical pages on TPU v6e."""
+    groups = index_q.shape[2]
+    pages = block_table.shape[1]
+    rows = max(NUM_SUBLANES, pl.next_power_of_2(groups))
+    padded_pages = pl.cdiv(pages, DECODE_PAGES_PER_TILE) * DECODE_PAGES_PER_TILE
+    q = jnp.pad(index_q[0, 0], ((0, rows - groups), (0, 0)))
+    table = jnp.pad(
+        block_table[0], (0, padded_pages - pages), constant_values=-1
+    )
+    local = jnp.where((local >= 0) & (local < pages), local, -1)
+    scores = pl.pallas_call(
+        _decode_paged_kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            in_specs=[
+                pl.BlockSpec(q.shape, lambda *_: (0, 0)),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            out_specs=pl.BlockSpec(),
+            scratch_shapes=(
+                pltpu.VMEM(
+                    (2, DECODE_PAGES_PER_TILE * PAGE_SIZE, keys.shape[-1]),
+                    keys.dtype,
+                ),
+                pltpu.SemaphoreType.DMA((2,)),
+            ),
+        ),
+        out_shape=jax.ShapeDtypeStruct((padded_pages, rows), jnp.float32),
+        name="msa_indexer_scores",
+    )(local[None], table, q, keys)
+    return scores[:pages, :groups].T[None, None]
 
 
 def _prefill_indexer_kernel(
