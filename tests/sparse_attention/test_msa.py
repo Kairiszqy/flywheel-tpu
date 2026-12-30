@@ -25,11 +25,13 @@ from flywheel_tpu.sparse_attention.msa.cache_write import msa_cache_write
 from flywheel_tpu.sparse_attention.msa.common import PAGE_SIZE
 from flywheel_tpu.sparse_attention.msa.decode import flash_msa_decode
 from flywheel_tpu.sparse_attention.msa.indexer import select_msa_blocks
+from flywheel_tpu.sparse_attention.msa.kernels.attention import msa_attention_pallas
 from flywheel_tpu.sparse_attention.msa.kernels.indexer import (
     indexer_page_major_top_k_pallas,
     indexer_top_k_pallas,
 )
 from flywheel_tpu.sparse_attention.msa.prefill import flash_msa_prefill
+from flywheel_tpu.sparse_attention.msa.routing import msa_schedule_from_selection
 from tests.sparse_attention.msa_reference import (
     attention_reference,
     select_reference,
@@ -66,7 +68,20 @@ def check_forward(args, top_k, output, sm_scale=None):
     )
 
 
-@pytest.mark.parametrize("tokens,pages", [(2, 18), (1, 18), (1, 1)])
+@pytest.mark.parametrize(
+    "tokens,pages",
+    [
+        (2, 18),
+        (1, 18),
+        (1, 1),
+        pytest.param(
+            33, 18, marks=pytest.mark.skipif(not V6E, reason="requires TPU v6e")
+        ),
+        pytest.param(
+            33, 32, marks=pytest.mark.skipif(not V6E, reason="requires TPU v6e")
+        ),
+    ],
+)
 def test_msa_m3_forward(tokens, pages):
     rng = np.random.default_rng(314)
 
@@ -76,15 +91,67 @@ def test_msa_m3_forward(tokens, pages):
     q = sample((1, tokens, 64, 128))
     k = sample((pages, 4, 128, 128))
     v = sample(k.shape)
+    if pages == 32:
+        # The reversed page table maps the partially filled local page to 0.
+        k = k.at[0, :, tokens:].set(jnp.nan)
+        v = v.at[0, :, tokens:].set(jnp.nan)
     index_q = sample((1, tokens, 4, 128))
     index_k = sample((pages, 128, 128))
     positions = (pages - 1) * 128 + jnp.arange(tokens, dtype=jnp.int32)[None]
+    if tokens > 32:
+        positions = positions.at[0, 2].set(-1)
     table = jnp.arange(pages - 1, -1, -1, dtype=jnp.int32)[None]
     args = (q, k, v, index_q, index_k, positions, table)
     actual = flash_msa_m3(*args, interpret=INTERPRET)
     assert actual.shape == q.shape
     assert actual.dtype == jnp.bfloat16
     check_forward(args, min(16, pages), actual)
+
+
+@pytest.mark.skipif(not V6E, reason="requires TPU v6e")
+def test_msa_resident_attention_preserves_repeated_physical_pages():
+    rng = np.random.default_rng(83)
+    q = jnp.asarray(rng.normal(size=(32, 4, 16, 128)), dtype=jnp.bfloat16)
+    shape = (32, 4, PAGE_SIZE, 128)
+    k = jnp.asarray(rng.normal(size=shape), dtype=jnp.bfloat16)
+    v = jnp.asarray(rng.normal(size=shape), dtype=jnp.bfloat16)
+    pages = jnp.broadcast_to(jnp.arange(16, dtype=jnp.int32), (32, 4, 16))
+    pages = pages.at[7, 2, 3].set(1)
+    lengths = jnp.full(pages.shape, PAGE_SIZE, jnp.int32)
+    lengths = lengths.at[7, 2, 3].set(7).at[2].set(0)
+    schedule = jnp.stack((pages, lengths), axis=-1)
+
+    @jax.jit
+    def run(q, k, v, schedule):
+        return msa_attention_pallas(
+            q, k, v, schedule, sm_scale=128**-0.5, interpret=False
+        )
+
+    # Adding an unused physical page selects paged attention for both cases.
+    pad = ((0, 1), (0, 0), (0, 0), (0, 0))
+    expected = run(q, jnp.pad(k, pad), jnp.pad(v, pad), schedule)
+    np.testing.assert_array_equal(run(q, k, v, schedule), expected)
+    np.testing.assert_array_equal(expected[2], 0)
+
+
+@pytest.mark.skipif(not V6E, reason="requires TPU v6e")
+@pytest.mark.parametrize("pages", [33, 257, 1024])
+def test_msa_vector_page_schedule(pages):
+    rng = np.random.default_rng(93)
+    table = jnp.asarray(rng.permutation(pages), jnp.int32)[None]
+    logical = jnp.asarray(rng.integers(-1, pages, (1, 33, 4, 16)), jnp.int32)
+    logical = logical.at[0, -1, 3, :5].set(
+        jnp.array([-1, 0, 0, pages - 2, pages - 1])
+    )
+    positions = jnp.full((1, 33), (pages - 1) * PAGE_SIZE + 11, jnp.int32)
+    positions = positions.at[0, 2].set(-1)
+    actual = jax.jit(
+        lambda *args: msa_schedule_from_selection(*args, interpret=False)
+    )(logical, positions, table)
+    expected = msa_schedule_from_selection(
+        logical, positions, table, interpret=True
+    )
+    np.testing.assert_array_equal(actual, expected)
 
 
 def test_msa_m3_rejects_other_index_dimensions():
