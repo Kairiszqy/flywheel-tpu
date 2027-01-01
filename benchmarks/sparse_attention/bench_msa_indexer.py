@@ -28,6 +28,7 @@ import jax
 import jax.numpy as jnp
 
 from benchmarks.common.timing import time_call
+from benchmarks.sparse_attention.msa_fused_indexer import fused_select
 from flywheel_tpu.sparse_attention.msa.attention import (
     M3_INDEX_DIM,
     M3_KV_HEADS,
@@ -35,6 +36,12 @@ from flywheel_tpu.sparse_attention.msa.attention import (
 )
 from flywheel_tpu.sparse_attention.msa.common import PAGE_SIZE
 from flywheel_tpu.sparse_attention.msa.indexer import select_msa_blocks
+
+IMPLEMENTATIONS = (
+    "baseline",
+    "global-overlap",
+    "global-serial",
+)
 
 
 def acquire_shared_tpu(stack):
@@ -66,8 +73,8 @@ def make_inputs(tokens, context):
     return jax.block_until_ready((q, k, positions, table))
 
 
-def trace_times(run, inputs, repeats, trace_dir):
-    """Read median device times for routing, Pallas scoring, and selection."""
+def trace_times(run, inputs, repeats, trace_dir, module_name):
+    """Read median device times for routing and its Pallas calls."""
     with jax.profiler.trace(str(trace_dir)):
         for _ in range(repeats):
             output = run(*inputs)
@@ -86,7 +93,7 @@ def trace_times(run, inputs, repeats, trace_dir):
         for line in plane.lines
         if line.name == "XLA Modules"
         for event in line.events
-        if event.name.startswith("jit_select_msa_blocks")
+        if event.name.startswith(f"jit_{module_name}(")
     ]
     ops = [
         (event.name.lstrip("%").partition(" ")[0], event.duration_ns / 1000)
@@ -95,12 +102,12 @@ def trace_times(run, inputs, repeats, trace_dir):
         for event in line.events
     ]
 
-    def stage_time(op_name):
+    def stage_time(*op_names):
         times = [
-            us for symbol, us in ops if symbol.partition(".")[0] == op_name
+            us for symbol, us in ops if symbol.partition(".")[0] in op_names
         ]
         if len(times) not in (0, repeats):
-            raise RuntimeError(f"Incomplete trace of {op_name} in {trace_dir}")
+            raise RuntimeError(f"Incomplete trace of {op_names} in {trace_dir}")
         return median(times) if times else None
 
     if len(routing) != repeats:
@@ -109,23 +116,43 @@ def trace_times(run, inputs, repeats, trace_dir):
         median(routing),
         stage_time("msa_indexer_scores"),
         stage_time("msa_indexer_top_k"),
+        stage_time(
+            "msa_indexer_global_overlap",
+            "msa_indexer_global_serial",
+        ),
     )
 
 
-def benchmark(tokens, context, trace_iters, trace_dir):
+def benchmark(tokens, context, trace_iters, trace_dir, implementation):
     """Print warm latency and useful matmul TFLOP/s for one workload."""
     inputs = make_inputs(tokens, context)
-    run = functools.partial(select_msa_blocks, top_k=M3_TOP_K, interpret=False)
+    if implementation == "baseline":
+        run = functools.partial(
+            select_msa_blocks, top_k=M3_TOP_K, interpret=False
+        )
+        module_name = "select_msa_blocks"
+    else:
+        run = jax.jit(
+            functools.partial(
+                fused_select,
+                k=M3_TOP_K,
+                interpret=False,
+                interleave=implementation == "global-overlap",
+            )
+        )
+        module_name = "fused_select"
     timing, _ = time_call(lambda state: (run(*state), state), inputs)
     prefix = f"q{tokens}-kv{context}-"
     if trace_dir is None:
         with TemporaryDirectory(prefix=prefix) as tmp:
-            routing, scoring, top_k = trace_times(
-                run, inputs, trace_iters, Path(tmp)
+            routing, scoring, top_k, fused = trace_times(
+                run, inputs, trace_iters, Path(tmp), module_name
             )
     else:
         capture = Path(mkdtemp(prefix=prefix, dir=trace_dir))
-        routing, scoring, top_k = trace_times(run, inputs, trace_iters, capture)
+        routing, scoring, top_k, fused = trace_times(
+            run, inputs, trace_iters, capture, module_name
+        )
 
     visible = sum(range(context - tokens + 1, context + 1))
     flops = 2 * M3_KV_HEADS * M3_INDEX_DIM * visible
@@ -135,10 +162,12 @@ def benchmark(tokens, context, trace_iters, trace_dir):
         else f"{'—':>8} {'—':>13}"
     )
     selection = f"{top_k:8.1f}" if top_k is not None else f"{'—':>8}"
+    streaming = f"{fused:8.1f}" if fused is not None else f"{'—':>8}"
+    optional_stage = f" {streaming}" if implementation != "baseline" else ""
     print(
         f"{tokens:>7} {context:>8} {timing['median_ms'] * 1000:>9.1f}"
         f" {routing:>9.1f} {flops / (routing * 1e6):>13.2f} {score}"
-        f" {selection}",
+        f" {selection}{optional_stage}",
         flush=True,
     )
 
@@ -153,6 +182,9 @@ def main():
     parser.add_argument("--trace-iters", type=int, default=20)
     parser.add_argument("--trace-dir", type=Path)
     parser.add_argument("--shared-host-locks", action="store_true")
+    parser.add_argument(
+        "--implementation", choices=IMPLEMENTATIONS, default="baseline"
+    )
     args = parser.parse_args()
     if min(args.query_tokens) < 1 or max(args.query_tokens) > min(
         args.context_tokens
@@ -174,13 +206,20 @@ def main():
             parser.error("use JAX_PLATFORMS=tpu for native timing")
         print(
             "  query  context   wall_us device_us route_TFLOP/s score_us"
-            " score_TFLOP/s  topk_us",
+            " score_TFLOP/s  topk_us"
+            + (" fused_us" if args.implementation != "baseline" else ""),
             flush=True,
         )
         for tokens, context in itertools.product(
             args.query_tokens, args.context_tokens
         ):
-            benchmark(tokens, context, args.trace_iters, args.trace_dir)
+            benchmark(
+                tokens,
+                context,
+                args.trace_iters,
+                args.trace_dir,
+                args.implementation,
+            )
 
 
 if __name__ == "__main__":
