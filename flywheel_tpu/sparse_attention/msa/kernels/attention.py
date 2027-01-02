@@ -14,9 +14,9 @@
 
 """RPA v3-style paged attention over MSA's per-query page selections.
 
-Each work item is one query token and KV head group. Gather several selected
-pages into VMEM and prefetch the next tile, including across work items.
-The separate K/V cache arrays are read directly by DMA.
+Each work item is one query token and KV head group. Gather selected pages
+from the separate K/V cache arrays into VMEM and prefetch ahead across work
+items. The v6e prefill schedule processes two independent work items at once.
 """
 
 import functools
@@ -37,9 +37,58 @@ MAX_PAGES_PER_TILE = 16
 WORK_PER_PROGRAM = 16
 V6E_WORK_PER_PROGRAM = 64
 V6E_PREFETCH_DEPTH = 3
+V6E_PREFILL_PAIR_SIZE = 2
+V6E_DECODE_ROWS = 32
 V6E_RESIDENT_PAGES = 32
 V6E_RESIDENT_QUERY_BLOCK = 16
 V6E_RESIDENT_BLOCKS_PER_PROGRAM = 4
+
+
+def _start_tile(
+    k_hbm,
+    v_hbm,
+    schedule_ref,
+    k_tiles,
+    v_tiles,
+    k_sems,
+    v_sems,
+    buffer,
+    work,
+    tile,
+    group,
+    pages_per_tile,
+    value_offset=0,
+):
+    """Start copying the live pages and count the transfers for each cache."""
+
+    def copy_page(slot, page, live):
+        @pl.when(live)
+        def _():
+            start = slot * PAGE_SIZE
+            pltpu.make_async_copy(
+                k_hbm.at[page, group],
+                k_tiles.at[buffer, pl.ds(start, PAGE_SIZE)],
+                k_sems.at[buffer],
+            ).start()
+            pltpu.make_async_copy(
+                v_hbm.at[page, group],
+                v_tiles.at[buffer, pl.ds(value_offset + start, PAGE_SIZE)],
+                v_sems.at[buffer],
+            ).start()
+
+    num_pages = jnp.int32(0)
+    for slot in range(pages_per_tile):
+        entry = 2 * (tile * pages_per_tile + slot)
+        live = schedule_ref[work, entry + 1] > 0
+        copy_page(slot, schedule_ref[work, entry], live)
+        num_pages += live.astype(jnp.int32)
+    return num_pages
+
+
+def _wait_for_tile(ref, sem, buffer, rows):
+    # A semaphore counts all bytes copied, including when slots have holes.
+    span = ref.at[buffer, pl.ds(0, rows)]
+    pltpu.make_async_copy(span, span, sem.at[buffer]).wait()
 
 
 def _attention_kernel(
@@ -67,28 +116,20 @@ def _attention_kernel(
     def start_tile(work, tile, buffer):
         group = (pl.program_id(0) * work_count + work) % groups
 
-        def copy_page(slot, page, live):
-            @pl.when(live)
-            def _():
-                span = pl.ds(slot * PAGE_SIZE, PAGE_SIZE)
-                pltpu.make_async_copy(
-                    k_hbm.at[page, group],
-                    k_tiles.at[buffer, span],
-                    k_sems.at[buffer],
-                ).start()
-                pltpu.make_async_copy(
-                    v_hbm.at[page, group],
-                    v_tiles.at[buffer, span],
-                    v_sems.at[buffer],
-                ).start()
-
-        num_pages = jnp.int32(0)
-        for slot in range(pages_per_tile):
-            entry = 2 * (tile * pages_per_tile + slot)
-            live = schedule_ref[work, entry + 1] > 0
-            copy_page(slot, schedule_ref[work, entry], live)
-            num_pages += live.astype(jnp.int32)
-        return num_pages
+        return _start_tile(
+            k_hbm,
+            v_hbm,
+            schedule_ref,
+            k_tiles,
+            v_tiles,
+            k_sems,
+            v_sems,
+            buffer,
+            work,
+            tile,
+            group,
+            pages_per_tile,
+        )
 
     def accumulate(query, work, tile, buffer, state):
         row_max, row_sum, acc = state
@@ -152,13 +193,8 @@ def _attention_kernel(
             )
 
             def compute():
-                # Each page signals the same semaphore. Wait for the total
-                # transfer size, even if some of the slots were skipped.
-                span = pl.ds(0, num_pages * PAGE_SIZE)
-                k_wait = k_tiles.at[buffer, span]
-                v_wait = v_tiles.at[buffer, span]
-                pltpu.make_async_copy(k_wait, k_wait, k_sems.at[buffer]).wait()
-                pltpu.make_async_copy(v_wait, v_wait, v_sems.at[buffer]).wait()
+                _wait_for_tile(k_tiles, k_sems, buffer, num_pages * PAGE_SIZE)
+                _wait_for_tile(v_tiles, v_sems, buffer, num_pages * PAGE_SIZE)
                 return accumulate(
                     query, work, tile, buffer, (row_max, row_sum, acc)
                 )
@@ -187,6 +223,148 @@ def _attention_kernel(
         return counts
 
     lax.fori_loop(0, work_count, attend_work, first_counts)
+
+
+def _v6e_attention_kernel(
+    q_ref,
+    k_hbm,
+    v_hbm,
+    schedule_ref,
+    output_ref,
+    kv_tiles,
+    dma,
+    *,
+    groups,
+    work_batch,
+    pages_per_tile,
+    scale,
+):
+    """Prefetch single-tile work and group independent QK and PV products."""
+    work_count, rows, head_dim = q_ref.shape
+    batches = work_count // work_batch
+    ahead = min(V6E_PREFETCH_DEPTH, batches)
+    ring = min(ahead + 1, batches)
+    tile_rows = pages_per_tile * PAGE_SIZE
+    offsets = jnp.arange(PAGE_SIZE, dtype=jnp.int32)[None, :]
+    value_offsets = jnp.arange(PAGE_SIZE, dtype=jnp.int32)[:, None]
+
+    def gather(batch):
+        # A slot stores K then V in VMEM. One semaphore accounts for both
+        # transfers while the persistent caches keep their separate layouts.
+        first_slot = work_batch * (batch % ring)
+        counts = []
+        for i in range(work_batch):
+            work = batch * work_batch + i
+            group = (pl.program_id(0) * work_count + work) % groups
+            slot = first_slot + i
+            counts.append(
+                _start_tile(
+                    k_hbm,
+                    v_hbm,
+                    schedule_ref,
+                    kv_tiles,
+                    kv_tiles,
+                    dma,
+                    dma,
+                    slot,
+                    work,
+                    0,
+                    group,
+                    pages_per_tile,
+                    value_offset=tile_rows,
+                )
+            )
+        return tuple(counts)
+
+    def wait(slot, count):
+        @pl.when(count > 0)
+        def _():
+            _wait_for_tile(kv_tiles, dma, slot, 2 * count * PAGE_SIZE)
+
+    def softmax(logits, lengths):
+        live = jnp.concatenate([offsets < length for length in lengths], axis=1)
+        scores = jnp.where(live, logits * scale, MASKED_SCORE)
+        row_max = jnp.maximum(scores.max(-1, keepdims=True), MASKED_SCORE)
+        weights = jnp.where(
+            live, jnp.exp2(scores - lane_broadcast(row_max, tile_rows)), 0
+        )
+        return weights.astype(kv_tiles.dtype), weights.sum(-1, keepdims=True)
+
+    def query(work):
+        q = q_ref[work]
+        if work_batch == 1:
+            # Pad inside the call so decode needs no separate pad and slice
+            # kernels around the attention launch.
+            q = jnp.pad(q, ((0, V6E_DECODE_ROWS - rows), (0, 0)))
+        return q
+
+    def attend(batch, staging):
+        first_work = batch * work_batch
+        first_slot = (batch % ring) * work_batch
+        next_batch = batch + ahead
+        new_counts = lax.cond(
+            next_batch < batches,
+            lambda: gather(next_batch),
+            lambda: (jnp.int32(0),) * work_batch,
+        )
+        counts = staging[0]
+        for i, count in enumerate(counts):
+            wait(first_slot + i, count)
+
+        active = sum(counts) > 0
+
+        @pl.when(active)
+        def _():
+            lengths = [
+                tuple(
+                    schedule_ref[first_work + i, 2 * j + 1]
+                    for j in range(pages_per_tile)
+                )
+                for i in range(work_batch)
+            ]
+            values = [
+                jnp.where(
+                    jnp.concatenate(
+                        [value_offsets < size for size in lens], axis=0
+                    ),
+                    kv_tiles[first_slot + i, pl.ds(tile_rows, tile_rows)],
+                    0,
+                )
+                for i, lens in enumerate(lengths)
+            ]
+            logits = [
+                lax.dot_general(
+                    query(first_work + i),
+                    kv_tiles[first_slot + i, pl.ds(0, tile_rows)],
+                    NT_DIM_NUMBERS,
+                    preferred_element_type=jnp.float32,
+                )
+                for i in range(work_batch)
+            ]
+            weights, sums = zip(*(
+                softmax(scores, lens) for scores, lens in zip(logits, lengths)
+            ))
+            products = [
+                jnp.dot(w, v, preferred_element_type=jnp.float32)
+                for w, v in zip(weights, values)
+            ]
+            for i, (pv, row_sum) in enumerate(zip(products, sums)):
+                denom = lane_broadcast(
+                    jnp.where(row_sum > 0, row_sum, 1), head_dim
+                )
+                output_ref[first_work + i] = (pv[:rows] / denom[:rows]).astype(
+                    output_ref.dtype
+                )
+
+        @pl.when(~active)
+        def _():
+            output_ref[pl.ds(first_work, work_batch)] = jnp.zeros(
+                (work_batch, rows, head_dim), output_ref.dtype
+            )
+
+        return (*staging[1:], new_counts)
+
+    lax.fori_loop(0, batches, attend, tuple(gather(i) for i in range(ahead)))
 
 
 def _resident_attention_kernel(
@@ -316,7 +494,6 @@ def _paged_attention(
     work_count = min(
         total_work, V6E_WORK_PER_PROGRAM if tuned else WORK_PER_PROGRAM
     )
-    prefetch_depth = V6E_PREFETCH_DEPTH if tuned else 1
     padding = -total_work % work_count
 
     rows = pl.cdiv(group_size, BF16_TILE_ROWS) * BF16_TILE_ROWS
@@ -336,24 +513,41 @@ def _paged_attention(
         memory_space=pltpu.SMEM,
     )
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    buffers = prefetch_depth + 1
-    tile = pltpu.VMEM((buffers, pages_per_tile * PAGE_SIZE, head_dim), q.dtype)
-    sem = pltpu.SemaphoreType.DMA((buffers,))
-    result = pl.pallas_call(
-        functools.partial(
+    if tuned:
+        work_batch = 1 if tokens == 1 else V6E_PREFILL_PAIR_SIZE
+        batches = work_count // work_batch
+        buffers = work_batch * min(V6E_PREFETCH_DEPTH + 1, batches)
+        tile = pltpu.VMEM(
+            (buffers, 2 * pages_per_tile * PAGE_SIZE, head_dim), q.dtype
+        )
+        scratch = (tile, pltpu.SemaphoreType.DMA((buffers,)))
+        kernel = functools.partial(
+            _v6e_attention_kernel,
+            groups=groups,
+            work_batch=work_batch,
+            pages_per_tile=pages_per_tile,
+            scale=sm_scale * LOG2E,
+        )
+    else:
+        tile = pltpu.VMEM((2, pages_per_tile * PAGE_SIZE, head_dim), q.dtype)
+        sem = pltpu.SemaphoreType.DMA((2,))
+        scratch = (tile, tile, sem, sem)
+        kernel = functools.partial(
             _attention_kernel,
             groups=groups,
             pages_per_tile=pages_per_tile,
             num_tiles=num_tiles,
-            prefetch_depth=prefetch_depth,
+            prefetch_depth=1,
             scale=sm_scale * LOG2E,
-        ),
+        )
+    result = pl.pallas_call(
+        kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
             grid=(pl.cdiv(total_work, work_count),),
             in_specs=(q_spec, hbm, hbm, schedule_spec),
             out_specs=q_spec,
-            scratch_shapes=(tile, tile, sem, sem),
+            scratch_shapes=scratch,
         ),
         out_shape=jax.ShapeDtypeStruct(q.shape, q.dtype),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
